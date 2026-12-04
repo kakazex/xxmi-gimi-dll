@@ -62,11 +62,11 @@ public:
 	// Constructs the hash map with an initial capacity.
 	// - Capacity should ideally be a power of two for optimal performance
 	// - Larger initial capacity reduces need for rehashing
-	FlatHashMap(size_t capacity = 1024)
+	FlatHashMap(size_t initial_capacity = 1024)
 	{
-		capacity = NextPow2(capacity);
-		table.resize(capacity);
-		mask = capacity - 1;
+		initial_capacity = NextPow2(initial_capacity);
+		table.resize(initial_capacity);
+		mask = initial_capacity - 1;
 		count = 0;
 		current_generation = 1; // 0 reserved as "empty"
 	}
@@ -269,6 +269,17 @@ public:
 		return table.size();
 	}
 
+	// Iterates over active entries.
+	template<typename F>
+	void for_each(F&& fn)
+	{
+		for (auto& e : table)
+		{
+			if (e.generation == current_generation)
+				fn(e.key, e.value);
+		}
+	}
+
 private:
 	std::vector<Entry> table; // Contiguous storage for cache efficiency
 	size_t count = 0;         // Number of active entries
@@ -384,6 +395,19 @@ private:
 	size_t data_size;
 };
 
+struct TextureOverride;
+
+// TextureOverride lookup memoised per resource. The resource description
+// never changes, so only the per-draw context filter such as
+// match_index_count still runs on each lookup. Lists keep the order of the
+// uncached lookup: hash_matches points into G->mTextureOverrideMap and
+// fuzzy_matches is the matching subset of G->mFuzzyTextureOverrides.
+struct TextureOverrideCandidates
+{
+	std::vector<TextureOverride>* hash_matches = nullptr;
+	std::vector<TextureOverride*> fuzzy_matches;
+};
+
 // Tracks info about specific resource instances:
 struct ResourceHandleInfo
 {
@@ -391,6 +415,15 @@ struct ResourceHandleInfo
 	uint32_t hash = 0;
 	uint32_t orig_hash = 0;	// Original hash at the time of creation
 	uint32_t data_hash = 0;	// Just the data hash for track_texture_updates
+	uint64_t dhash = 0;
+	uint64_t dhash_generation = 0;
+	uint64_t dhash_mip_level = (uint64_t)-1;
+
+	// Cleared on config reload, rebuilt on next lookup. The hash list is
+	// also rebuilt when track_texture_updates changes the hash:
+	bool texture_override_candidates_valid = false;
+	uint32_t texture_override_hash = 0;
+	TextureOverrideCandidates texture_override_candidates;
 
 	// CPU-side copy of the resource data captured via hooks or staging buffer.
 	// Used to compute hashes for arbitrary regions without re-mapping
@@ -415,6 +448,16 @@ struct ResourceHandleInfo
 		D3D11_TEXTURE3D_DESC desc3D;
 	};
 
+	// Texture subresource tracking.
+	// Indexed using D3D11CalcSubresource(mip, arraySlice, mip_levels).
+	// These are the actual dimensions of the created resource, not
+	// necessarily the values from the original creation descriptor.
+	UINT mip_levels = 0;
+	UINT array_size = 0;
+	uint64_t resource_generation = 0;
+	// One entry per subresource. Access only while G->mResourcesLock is held.
+	std::vector<uint64_t> subresource_generations;
+
 	void InitializeDataCache(size_t size, size_t offset = 0);
 	void SetDataCache(void* src, size_t size);
 	void SetDataCacheRegion(const void* src, size_t size, UINT offset);
@@ -425,6 +468,18 @@ struct ResourceHandleInfo
 
 	void CacheRegionHash(const RegionHashKeyL2& key, uint32_t hash);
 	uint32_t GetCachedRegionHash(const RegionHashKeyL2& key);
+
+	void InitializeSubresourceTracking(UINT mipLevels, UINT arraySize, bool dataUploaded = false);
+	void ProcessSubresourceUpdate(UINT subresource, bool fullSubresource, bool discard);
+	void ProcessResourceCopy(const ResourceHandleInfo* srcInfo);
+	void ProcessSubresourceCopy(UINT dstSubresource, bool sourceInitialized, bool fullDestinationSubresource, bool discard = false);
+	void ProcessGenerateMips(UINT mostDetailedMip, UINT viewMipLevels, UINT firstArraySlice, UINT viewArraySize);
+	
+	bool IsSubresourceUploaded(UINT subresource) const;
+	uint64_t GetSubresourceGeneration(UINT subresource) const;
+	UINT GetSubresourceIndex(UINT mip, UINT arraySlice = 0) const;
+
+	UINT FindOptimalMip(const D3D11_TEXTURE2D_DESC& desc, UINT min_mip_size, uint64_t min_generation);
 };
 
 struct CopySubresourceRegionContamination
@@ -446,17 +501,17 @@ struct CopySubresourceRegionContamination
 	void Update(bool partial, UINT DstX, UINT DstY, UINT DstZ, const D3D11_BOX *SrcBox)
 	{
 		this->partial = this->partial || partial;
-		this->DstX = max(this->DstX, DstX);
-		this->DstY = max(this->DstY, DstY);
-		this->DstZ = max(this->DstZ, DstZ);
+		this->DstX = std::max(this->DstX, DstX);
+		this->DstY = std::max(this->DstY, DstY);
+		this->DstZ = std::max(this->DstZ, DstZ);
 		if (SrcBox) {
-			this->SrcBox.left = max(this->SrcBox.left, SrcBox->left);
-			this->SrcBox.top = max(this->SrcBox.top, SrcBox->top);
-			this->SrcBox.front = max(this->SrcBox.front, SrcBox->front);
+			this->SrcBox.left = std::max(this->SrcBox.left, SrcBox->left);
+			this->SrcBox.top = std::max(this->SrcBox.top, SrcBox->top);
+			this->SrcBox.front = std::max(this->SrcBox.front, SrcBox->front);
 
-			this->SrcBox.right = min(this->SrcBox.right, SrcBox->right);
-			this->SrcBox.bottom = min(this->SrcBox.bottom, SrcBox->bottom);
-			this->SrcBox.back = min(this->SrcBox.back, SrcBox->back);
+			this->SrcBox.right = std::min(this->SrcBox.right, SrcBox->right);
+			this->SrcBox.bottom = std::min(this->SrcBox.bottom, SrcBox->bottom);
+			this->SrcBox.back = std::min(this->SrcBox.back, SrcBox->back);
 		}
 	}
 };
@@ -536,6 +591,7 @@ struct ResourceHashInfo
 
 typedef std::unordered_map<uint32_t, struct ResourceHashInfo> ResourceInfoMap;
 
+class HackerContext;
 class CustomResource;
 
 // This is a COM object that can be attached to a resource via
@@ -580,12 +636,27 @@ uint32_t CalcTexture3DDataHash(const D3D11_TEXTURE3D_DESC *pDesc, const D3D11_SU
 ResourceHandleInfo* GetResourceHandleInfo(ID3D11Resource *resource);
 uint32_t GetOrigResourceHash(ID3D11Resource *resource);
 uint32_t GetResourceHash(ID3D11Resource *resource);
-static bool CacheBufferData(ID3D11DeviceContext* context, ID3D11Buffer* buffer, ResourceHandleInfo* info);
+static bool CacheBufferData(HackerContext* context, ID3D11Buffer* buffer, ResourceHandleInfo* info);
 void ClearResourceRegionHashCache(ID3D11Resource* resource);
 UINT GetVertexBufferRegionOffset(UINT stride, DrawCallInfo* call_info, UINT byte_offset);
 UINT GetIndexBufferRegionOffset(DXGI_FORMAT format, DrawCallInfo* call_info, UINT byte_offset);
 UINT GetIndexBufferRegionSize(DXGI_FORMAT format, DrawCallInfo* call_info);
 UINT GetVertexBufferRegionSize(UINT stride, DrawCallInfo* call_info);
+
+void UpdateTextureSubresourceState(ID3D11Resource* resource, UINT subresource, bool fullSubresource, bool discard);
+void UpdateTextureResourceStateFromCopy(ID3D11Resource* dstResource, ID3D11Resource* srcResource);
+void UpdateTextureGenerateMipsState(ID3D11ShaderResourceView* pShaderResourceView);
+void UpdateTextureSubresourceStateFromResolve(ID3D11Resource* pDstResource, UINT DstSubresource, ID3D11Resource* pSrcResource, UINT SrcSubresource);
+void UpdateTextureSubresourceStateFromCopy(
+	ID3D11Resource* pDstResource,
+	UINT DstSubresource,
+	UINT DstX,
+	UINT DstY,
+	UINT DstZ,
+	ID3D11Resource* pSrcResource,
+	UINT SrcSubresource,
+	const D3D11_BOX* pSrcBox,
+	UINT CopyFlags = 0);
 
 float BitCastToFloat(uint32_t bits);
 uint32_t BitCastToUint(float bits);
@@ -602,8 +673,10 @@ struct GridPos
 GridPos UnpackCellCoords(uint32_t packed);
 uint32_t SpatialDistanceChebyshev(const GridPos& a, const GridPos& b);
 
-uint32_t GetRegionHash(ID3D11DeviceContext* context, ID3D11Buffer* buffer, UINT offset, UINT size, CustomResource* custom_resource = nullptr);
-uint32_t GetSpatialHash(ID3D11DeviceContext* context, ID3D11Buffer* buffer, UINT offset_x, UINT offset_y, UINT offset_z, float cell_size = 0.125f, CustomResource* custom_resource = nullptr);
+uint32_t GetRegionHash(HackerContext* context, ID3D11Buffer* buffer, UINT offset, UINT size, CustomResource* custom_resource = nullptr);
+uint32_t GetSpatialHash(HackerContext* context, ID3D11Buffer* buffer, UINT offset_x, UINT offset_y, UINT offset_z, float cell_size = 0.125f, CustomResource* custom_resource = nullptr);
+bool GetDhash(HackerContext* context, ID3D11Resource* resource, UINT prefer_mip_size, bool rehash_updated_mip, uint64_t& out_hash, ID3D11View* view = nullptr);
+unsigned HammingDistance(uint64_t a, uint64_t b);
 
 void MarkResourceHashContaminated(ID3D11Resource *dest, UINT DstSubresource,
 		ID3D11Resource *src, UINT srcSubresource, char type,
@@ -841,12 +914,17 @@ TextureOverrideFuzzyMatches* get_fuzzy_matches_by_draw_info(DrawCallInfo* call_i
 
 template <typename DescType>
 void find_texture_overrides(uint32_t hash, const DescType *desc, TextureOverrideMatches *matches, DrawCallInfo *call_info);
-void find_texture_overrides_for_resource_by_hash(ID3D11Resource* resource, TextureOverrideMatches* matches, DrawCallInfo* call_info);
-void find_texture_overrides_for_resource_desc(ID3D11Resource *resource, TextureOverrideMatches *matches, DrawCallInfo *call_info);
 void find_texture_overrides_for_resource(ID3D11Resource *resource, TextureOverrideMatches *matches, DrawCallInfo *call_info);
 void find_texture_override_for_hash(uint32_t hash, TextureOverrideMatches* matches, DrawCallInfo* call_info);
 
 void find_texture_overrides_by_hash_from_fuzzy_matches(uint32_t hash, TextureOverrideFuzzyMatches* fuzzy_matches, TextureOverrideMatches* matches, DrawCallInfo* call_info);
 void find_texture_overrides_for_resource_by_hash_from_fuzzy_matches(ID3D11Resource* resource, TextureOverrideFuzzyMatches* fuzzy_matches, TextureOverrideMatches* matches, DrawCallInfo* call_info);
+
+// Memoised lookup, see TextureOverrideCandidates. Returns NULL for resources
+// without handle info, i.e. created by 3DMigoto or the swap chain, which
+// never match a TextureOverride.
+TextureOverrideCandidates* get_texture_override_candidates(ID3D11Resource* resource);
+void find_fuzzy_texture_overrides_for_resource(ID3D11Resource* resource, TextureOverrideMatches* matches, DrawCallInfo* call_info);
+void InvalidateTextureOverrideCandidates();
 
 void ClearRegionHashesGlobalCache();

@@ -7,11 +7,7 @@
 #include "profiling.h"
 #include "overlay.h"
 
-// DirectXTK headers fail to include their own pre-requisits. We just want
-// GetSurfaceInfo from LoaderHelpers
-#include "DirectXTK/Src/pch.h"
-#include "DirectXTK/Src/PlatformHelpers.h"
-#include "DirectXTK/Src/LoaderHelpers.h"
+#include <DirectXTex.h>
 
 // Overloaded functions to log any kind of resource description (useful to call
 // from templates):
@@ -535,7 +531,7 @@ static size_t Texture1DLength(
 {
 	// At the moment we are only using the first mip-map level, but this
 	// should work if we wanted to use another:
-	UINT mip_width = max(pDesc->Width >> level, 1);
+	UINT mip_width = std::max(pDesc->Width >> level, 1u);
 
 	// For Texture1Ds we can't use the row pitch, so we have to calculate
 	// the size ourselves based on the format size and mip-map width. This
@@ -561,8 +557,8 @@ static size_t Texture2DLength(
 
 	// At the moment we are only using the first mip-map level, but this
 	// should work if we wanted to use another:
-	UINT mip_width = max(pDesc->Width >> level, 1);
-	UINT mip_height = max(pDesc->Height >> level, 1);
+	UINT mip_width = std::max(pDesc->Width >> level, 1u);
+	UINT mip_height = std::max(pDesc->Height >> level, 1u);
 
 	block_size = CompressedFormatBlockSize(pDesc->Format);
 
@@ -592,9 +588,9 @@ static size_t Texture3DLength(
 
 	// At the moment we are only using the first mip-map level, but this
 	// should work if we wanted to use another:
-	UINT mip_width = max(pDesc->Width >> level, 1);
-	UINT mip_height = max(pDesc->Height >> level, 1);
-	UINT mip_depth = max(pDesc->Depth >> level, 1);
+	UINT mip_width = std::max(pDesc->Width >> level, 1u);
+	UINT mip_height = std::max(pDesc->Height >> level, 1u);
+	UINT mip_depth = std::max(pDesc->Depth >> level, 1u);
 
 	block_size = CompressedFormatBlockSize(pDesc->Format);
 
@@ -653,10 +649,18 @@ static uint32_t hash_tex2d_data(uint32_t hash, const void *data, size_t length,
 	if (!zero_padding && !skip_padding)
 		return crc32c_hw(hash, data, length);
 
-	DirectX::LoaderHelpers::GetSurfaceInfo(pDesc->Width, pDesc->Height, pDesc->Format, &slice_pitch, &row_pitch, &row_count);
+	HRESULT hr = DirectX::ComputePitch(pDesc->Format, pDesc->Width, pDesc->Height, row_pitch, slice_pitch);
+
+	if (FAILED(hr))
+		return crc32c_hw(hash, data, length);
+
+	row_count = DirectX::ComputeScanlines(pDesc->Format, pDesc->Height);
+
+	if (!row_count)
+		return crc32c_hw(hash, data, length);
 
 	uint8_t *sptr = (uint8_t*)data;
-	size_t msize = min(row_pitch, mapped_row_pitch);
+	size_t msize = std::min(row_pitch, (size_t)mapped_row_pitch);
 
 	signed padding = (signed)mapped_row_pitch - (signed)row_pitch;
 	uint8_t *zeroes = NULL;
@@ -667,12 +671,12 @@ static uint32_t hash_tex2d_data(uint32_t hash, const void *data, size_t length,
 
 	signed remaining = (signed)length;
 	for (size_t h = 0; h < row_count && remaining > 0; h++) {
-		hash = crc32c_hw(hash, sptr, min(msize, (unsigned)remaining));
+		hash = crc32c_hw(hash, sptr, std::min(msize, (size_t)remaining));
 		sptr += mapped_row_pitch;
 		remaining -= (signed)msize;
 
 		if (zeroes && remaining > 0) {
-			hash = crc32c_hw(hash, zeroes, min(padding, remaining));
+			hash = crc32c_hw(hash, zeroes, std::min(padding, remaining));
 			remaining -= padding;
 		}
 	}
@@ -860,6 +864,276 @@ uint32_t GetResourceHash(ID3D11Resource *resource)
 	return 0;
 }
 
+static ResourceHandleInfo* FindTrackedTexture2DNoLock(ID3D11Resource* resource)
+{
+	if (!resource)
+		return nullptr;
+
+	auto it = lookup_resource_handle_info(resource);
+
+	if (it == G->mResources.end())
+		return nullptr;
+
+	ResourceHandleInfo& info = it->second;
+
+	if (info.type != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+		return nullptr;
+
+	return &info;
+}
+
+void UpdateTextureSubresourceState(ID3D11Resource* resource, UINT subresource, bool fullSubresource, bool discard)
+{
+    if (!resource)
+        return;
+
+	{
+		CriticalSectionGuard(&G->mResourcesLock);
+
+		ResourceHandleInfo* info = FindTrackedTexture2DNoLock(resource);
+
+		if (!info)
+			return;
+
+		info->ProcessSubresourceUpdate(subresource, fullSubresource, discard);
+	}
+}
+
+void UpdateTextureResourceStateFromCopy(ID3D11Resource* dstResource, ID3D11Resource* srcResource)
+{
+	if (!dstResource)
+		return;
+
+	{
+		CriticalSectionGuard(&G->mResourcesLock);
+
+		ResourceHandleInfo* dstInfo = FindTrackedTexture2DNoLock(dstResource);
+
+		if (!dstInfo)
+			return;
+
+		ResourceHandleInfo* srcInfo = srcResource ? FindTrackedTexture2DNoLock(srcResource) : nullptr;
+		dstInfo->ProcessResourceCopy(srcInfo);
+	}
+}
+
+struct Texture2DViewRange
+{
+	UINT mostDetailedMip = 0;
+	UINT mipLevels = 0;
+	UINT firstArraySlice = 0;
+	UINT arraySize = 0;
+};
+
+bool GetTexture2DViewRange(const D3D11_SHADER_RESOURCE_VIEW_DESC& desc, Texture2DViewRange& range)
+{
+	switch (desc.ViewDimension)
+	{
+	case D3D11_SRV_DIMENSION_TEXTURE2D:
+		range.mostDetailedMip = desc.Texture2D.MostDetailedMip;
+		range.mipLevels = desc.Texture2D.MipLevels;
+		range.firstArraySlice = 0;
+		range.arraySize = 1;
+		return true;
+
+	case D3D11_SRV_DIMENSION_TEXTURE2DARRAY:
+		range.mostDetailedMip = desc.Texture2DArray.MostDetailedMip;
+		range.mipLevels = desc.Texture2DArray.MipLevels;
+		range.firstArraySlice = desc.Texture2DArray.FirstArraySlice;
+		range.arraySize = desc.Texture2DArray.ArraySize;
+		return true;
+
+	case D3D11_SRV_DIMENSION_TEXTURE2DMS:
+		range.mostDetailedMip = 0;
+		range.mipLevels = 1;
+		range.firstArraySlice = 0;
+		range.arraySize = 1;
+		return true;
+
+	case D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY:
+		range.mostDetailedMip = 0;
+		range.mipLevels = 1;
+		range.firstArraySlice = desc.Texture2DMSArray.FirstArraySlice;
+		range.arraySize = desc.Texture2DMSArray.ArraySize;
+		return true;
+
+	case D3D11_SRV_DIMENSION_TEXTURECUBE:
+		range.mostDetailedMip = desc.TextureCube.MostDetailedMip;
+		range.mipLevels = desc.TextureCube.MipLevels;
+		range.firstArraySlice = 0;
+		range.arraySize = 6;
+		return true;
+
+	case D3D11_SRV_DIMENSION_TEXTURECUBEARRAY:
+		if (desc.TextureCubeArray.NumCubes > UINT_MAX / 6)
+			return false;
+		range.mostDetailedMip = desc.TextureCubeArray.MostDetailedMip;
+		range.mipLevels = desc.TextureCubeArray.MipLevels;
+		range.firstArraySlice = desc.TextureCubeArray.First2DArrayFace;
+		range.arraySize = desc.TextureCubeArray.NumCubes * 6;
+		return true;
+
+	default:
+		return false;
+	}
+}
+
+void UpdateTextureGenerateMipsState(ID3D11ShaderResourceView* pShaderResourceView)
+{
+	if (!pShaderResourceView)
+		return;
+
+	D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+	pShaderResourceView->GetDesc(&srvDesc);
+
+	Texture2DViewRange range;
+
+	if (!GetTexture2DViewRange(srvDesc, range))
+		return;
+
+	ID3D11Resource* resource = nullptr;
+	pShaderResourceView->GetResource(&resource);
+
+	if (!resource)
+		return;
+
+	{
+		CriticalSectionGuard(&G->mResourcesLock);
+
+		ResourceHandleInfo* info = FindTrackedTexture2DNoLock(resource);
+
+		if (!info)
+			return;
+		
+		info->ProcessGenerateMips(range.mostDetailedMip, range.mipLevels, range.firstArraySlice, range.arraySize);
+	}
+
+	resource->Release();
+}
+
+void UpdateTextureSubresourceStateFromResolve(ID3D11Resource* pDstResource, UINT DstSubresource, ID3D11Resource* pSrcResource, UINT SrcSubresource)
+{
+	if (!pDstResource || !pSrcResource)
+		return;
+
+	{
+		CriticalSectionGuard(&G->mResourcesLock);
+
+		ResourceHandleInfo* dstInfo = FindTrackedTexture2DNoLock(pDstResource);
+
+		if (!dstInfo)
+			return;
+
+		ResourceHandleInfo* srcInfo = FindTrackedTexture2DNoLock(pSrcResource);
+
+		const bool sourceInitialized = srcInfo && srcInfo->IsSubresourceUploaded(SrcSubresource);
+
+		// Resolve always replaces the entire destination subresource.
+		dstInfo->ProcessSubresourceCopy(DstSubresource, sourceInitialized, true, false);
+	}
+}
+
+static UINT GetMipDimension(UINT dimension, UINT mip)
+{
+	while (mip-- && dimension > 1)
+		dimension >>= 1;
+
+	return (std::max)(1u, dimension);
+}
+
+static bool IsFullTexture2DCopy(
+	const ResourceHandleInfo* dstInfo,
+	UINT dstSubresource,
+	UINT dstX,
+	UINT dstY,
+	UINT dstZ,
+	const ResourceHandleInfo* srcInfo,
+	UINT srcSubresource,
+	const D3D11_BOX* pSrcBox)
+{
+	if (!dstInfo || !srcInfo ||
+		dstInfo->mip_levels == 0 ||
+		srcInfo->mip_levels == 0 ||
+		dstSubresource >= dstInfo->subresource_generations.size() ||
+		srcSubresource >= srcInfo->subresource_generations.size())
+		return false;
+
+	// Destination must start at the origin.
+	if (dstX != 0 || dstY != 0 || dstZ != 0)
+		return false;
+
+	const UINT dstMip = dstSubresource % dstInfo->mip_levels;
+	const UINT srcMip = srcSubresource % srcInfo->mip_levels;
+
+	const UINT dstWidth = GetMipDimension(dstInfo->desc2D.Width, dstMip);
+	const UINT dstHeight = GetMipDimension(dstInfo->desc2D.Height, dstMip);
+
+	const UINT srcWidth = GetMipDimension(srcInfo->desc2D.Width, srcMip);
+	const UINT srcHeight = GetMipDimension(srcInfo->desc2D.Height, srcMip);
+
+	UINT copyWidth = srcWidth;
+	UINT copyHeight = srcHeight;
+
+	if (pSrcBox)
+	{
+		if (pSrcBox->left >= pSrcBox->right ||
+			pSrcBox->top >= pSrcBox->bottom ||
+			pSrcBox->front != 0 ||
+			pSrcBox->back != 1 ||
+			pSrcBox->right > srcWidth ||
+			pSrcBox->bottom > srcHeight)
+			return false;
+
+		copyWidth = pSrcBox->right - pSrcBox->left;
+		copyHeight = pSrcBox->bottom - pSrcBox->top;
+	}
+
+	return copyWidth == dstWidth && copyHeight == dstHeight;
+}
+
+void UpdateTextureSubresourceStateFromCopy(
+	ID3D11Resource* pDstResource,
+	UINT DstSubresource,
+	UINT DstX,
+	UINT DstY,
+	UINT DstZ,
+	ID3D11Resource* pSrcResource,
+	UINT SrcSubresource,
+	const D3D11_BOX* pSrcBox,
+	UINT CopyFlags)
+{
+	if (!pDstResource || !pSrcResource)
+		return;
+
+	// Empty source boxes are no-op copies.
+	if (pSrcBox &&
+		(pSrcBox->left >= pSrcBox->right ||
+			pSrcBox->top >= pSrcBox->bottom ||
+			pSrcBox->front >= pSrcBox->back))
+		return;
+
+	const bool discard = (CopyFlags & D3D11_COPY_DISCARD) != 0;
+
+	{
+		CriticalSectionGuard(&G->mResourcesLock);
+
+		ResourceHandleInfo* dstInfo = FindTrackedTexture2DNoLock(pDstResource);
+
+		if (!dstInfo)
+			return;
+
+		ResourceHandleInfo* srcInfo = FindTrackedTexture2DNoLock(pSrcResource);
+
+		// Read source state before modifying destination state.
+		const bool sourceInitialized = srcInfo && srcInfo->IsSubresourceUploaded(SrcSubresource);
+
+		const bool fullDestinationSubresource =
+			IsFullTexture2DCopy(dstInfo, DstSubresource, DstX, DstY, DstZ, srcInfo, SrcSubresource, pSrcBox);
+
+		dstInfo->ProcessSubresourceCopy(DstSubresource, sourceInitialized, fullDestinationSubresource, discard);
+	}
+}
+
 uint32_t CalcTexture1DDataHash(
 	const D3D11_TEXTURE1D_DESC *pDesc,
 	const D3D11_SUBRESOURCE_DATA *pInitialData)
@@ -949,21 +1223,21 @@ static bool GetResourceInfoFields(struct ResourceHashInfo *info, UINT subresourc
 	UINT mips;
 	switch (info->type) {
 		case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
-			mips = max(info->tex2d_desc.MipLevels, 1);
+			mips = std::max(info->tex2d_desc.MipLevels, 1u);
 			*idx = subresource / mips;
 			*mip = subresource % mips;
-			*width = max(info->tex2d_desc.Width >> *mip, 1);
-			*height = max(info->tex2d_desc.Height >> *mip, 1);
+			*width = std::max(info->tex2d_desc.Width >> *mip, 1u);
+			*height = std::max(info->tex2d_desc.Height >> *mip, 1u);
 			*depth = 1;
 			*array_size = info->tex2d_desc.ArraySize;
 			return true;
 		case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
-			mips = max(info->tex3d_desc.MipLevels, 1);
+			mips = std::max(info->tex3d_desc.MipLevels, 1u);
 			*idx = subresource / mips;
 			*mip = subresource % mips;
-			*width = max(info->tex3d_desc.Width >> *mip, 1);
-			*height = max(info->tex3d_desc.Height >> *mip, 1);
-			*depth = max(info->tex3d_desc.Depth >> *mip, 1);
+			*width = std::max(info->tex3d_desc.Width >> *mip, 1u);
+			*height = std::max(info->tex3d_desc.Height >> *mip, 1u);
+			*depth = std::max(info->tex3d_desc.Depth >> *mip, 1u);
 			*array_size = 1;
 			return true;
 	}
@@ -981,13 +1255,25 @@ void MarkResourceHashContaminated(ID3D11Resource *dest, UINT DstSubresource,
 	UINT dstWidth = 1, dstHeight = 1, dstDepth = 1, dstMip = 0, dstIdx = 0, dstArraySize = 1;
 	bool partial = false;
 	ResourceInfoMap::iterator info_i;
+	D3D11_RESOURCE_DIMENSION dim;
 	Profiling::State profiling_state;
 
 	if (!dest)
 		return;
 
-	if (Profiling::mode == Profiling::Mode::SUMMARY)
+	if (Profiling::mode == Profiling::Mode::SUMMARY) {
+		Profiling::hash_tracking_overhead.count++;
 		Profiling::start(&profiling_state);
+	}
+
+	// Contamination is only tracked for 2D/3D textures (see
+	// supports_hash_tracking), but the bulk of the calls here are for
+	// buffers - constant buffers Mapped or UpdateSubresource'd on every
+	// draw. Ask the resource for its type up front so those bail before
+	// taking the locks and searching the resource map for nothing:
+	dest->GetType(&dim);
+	if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D && dim != D3D11_RESOURCE_DIMENSION_TEXTURE3D)
+		goto out_profile;
 
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 
@@ -1001,6 +1287,9 @@ void MarkResourceHashContaminated(ID3D11Resource *dest, UINT DstSubresource,
 	dstHash = dst_handle_info->orig_hash;
 	if (!dstHash)
 		goto out_unlock;
+
+	if (Profiling::mode == Profiling::Mode::SUMMARY)
+		Profiling::hash_tracking_overhead.hits++;
 
 	// Faster than catching an out_of_range exception from .at():
 	info_i = G->mResourceInfo.find(dstHash);
@@ -1091,6 +1380,7 @@ void MarkResourceHashContaminated(ID3D11Resource *dest, UINT DstSubresource,
 out_unlock:
 	LeaveCriticalSection(&G->mCriticalSection);
 
+out_profile:
 	if (Profiling::mode == Profiling::Mode::SUMMARY)
 		Profiling::end(&profiling_state, &Profiling::hash_tracking_overhead);
 }
@@ -1668,18 +1958,6 @@ static uint32_t get_hash_for_resource(ID3D11Resource* resource)
 	return hash;
 }
 
-void find_texture_overrides_for_resource_by_hash(ID3D11Resource *resource, TextureOverrideMatches *matches, DrawCallInfo *call_info)
-{
-	if (G->mTextureOverrideMap.empty())
-		return;
-
-	uint32_t hash = get_hash_for_resource(resource);
-	if (!hash)
-		return;
-
-	find_texture_override_for_hash(hash, matches, call_info);
-}
-
 TextureOverrideFuzzyMatches* get_fuzzy_matches_by_draw_info(DrawCallInfo* call_info)
 {
 	if (call_info->IndexCount)
@@ -1719,14 +1997,171 @@ void find_texture_overrides_for_resource_by_hash_from_fuzzy_matches(ID3D11Resour
 	find_texture_overrides_by_hash_from_fuzzy_matches(hash, fuzzy_matches, matches, call_info);
 }
 
+// find_texture_overrides_for_desc without the draw context filter, for caching:
+template <typename DescType>
+static void collect_fuzzy_texture_overrides_for_desc(const DescType *desc, std::vector<TextureOverride*> *out)
+{
+	FuzzyTextureOverrides::iterator i;
+	Profiling::State profiling_state;
+
+	if (Profiling::mode == Profiling::Mode::SUMMARY) {
+		Profiling::texture_override_fuzzy_match_overhead.count++;
+		Profiling::start(&profiling_state);
+	}
+
+	for (i = G->mFuzzyTextureOverrides.begin(); i != G->mFuzzyTextureOverrides.end(); i++) {
+		if ((*i)->matches(desc))
+			out->push_back((*i)->texture_override);
+	}
+
+	if (Profiling::mode == Profiling::Mode::SUMMARY) {
+		Profiling::end(&profiling_state, &Profiling::texture_override_fuzzy_match_overhead);
+		if (!out->empty())
+			Profiling::texture_override_fuzzy_match_overhead.hits++;
+	}
+}
+
+static void collect_fuzzy_texture_overrides_for_resource(ID3D11Resource *resource, std::vector<TextureOverride*> *out)
+{
+	D3D11_RESOURCE_DIMENSION dimension;
+	resource->GetType(&dimension);
+	switch (dimension) {
+		case D3D11_RESOURCE_DIMENSION_BUFFER:
+		{
+			D3D11_BUFFER_DESC desc;
+			((ID3D11Buffer*)resource)->GetDesc(&desc);
+			return collect_fuzzy_texture_overrides_for_desc(&desc, out);
+		}
+		case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
+		{
+			D3D11_TEXTURE1D_DESC desc;
+			((ID3D11Texture1D*)resource)->GetDesc(&desc);
+			return collect_fuzzy_texture_overrides_for_desc(&desc, out);
+		}
+		case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
+		{
+			D3D11_TEXTURE2D_DESC desc;
+			((ID3D11Texture2D*)resource)->GetDesc(&desc);
+			return collect_fuzzy_texture_overrides_for_desc(&desc, out);
+		}
+		case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
+		{
+			D3D11_TEXTURE3D_DESC desc;
+			((ID3D11Texture3D*)resource)->GetDesc(&desc);
+			return collect_fuzzy_texture_overrides_for_desc(&desc, out);
+		}
+	}
+}
+
+void InvalidateTextureOverrideCandidates()
+{
+	EnterCriticalSectionPretty(&G->mResourcesLock);
+
+	for (auto &entry : G->mResources) {
+		entry.second.texture_override_candidates_valid = false;
+		entry.second.texture_override_candidates.hash_matches = NULL;
+		entry.second.texture_override_candidates.fuzzy_matches.clear();
+	}
+
+	LeaveCriticalSection(&G->mResourcesLock);
+}
+
+// Must be called with G->mCriticalSection held, and the returned candidates
+// read before releasing it: they are built and stored in ResourceHandleInfo
+// here, so concurrent draws on deferred contexts must not race on them.
+//
+// hash_matches is keyed on the whole-resource hash (handle_info->hash), so
+// it is only valid for lookups by that hash. Region hash lookups (a vertex
+// or index buffer shared by several meshes, see track_region_hashes) do
+// their own hash matching by region_hash and only use fuzzy_matches from
+// here, which depend on the resource description alone and are therefore
+// the same for every region of the buffer.
+TextureOverrideCandidates* get_texture_override_candidates(ID3D11Resource *resource)
+{
+	ResourceHandleInfo *handle_info = GetResourceHandleInfo(resource);
+	if (!handle_info)
+		return NULL;
+
+	TextureOverrideCandidates *candidates = &handle_info->texture_override_candidates;
+
+	if (!handle_info->texture_override_candidates_valid) {
+		if (!G->mFuzzyTextureOverrides.empty())
+			collect_fuzzy_texture_overrides_for_resource(resource, &candidates->fuzzy_matches);
+
+		handle_info->texture_override_candidates_valid = true;
+		handle_info->texture_override_hash = handle_info->hash + 1; // force rebuild below
+	}
+
+	if (handle_info->texture_override_hash != handle_info->hash) {
+		candidates->hash_matches = NULL;
+
+		if (handle_info->hash && !G->mTextureOverrideMap.empty()) {
+			TextureOverrideMap::iterator i = lookup_textureoverride(handle_info->hash);
+			if (i != G->mTextureOverrideMap.end())
+				candidates->hash_matches = &i->second;
+		}
+
+		handle_info->texture_override_hash = handle_info->hash;
+	}
+
+	return candidates;
+}
+
+// Fuzzy (match_*) matching only, from the per resource cache. Used by the
+// region hash path, which has already done its hash matching by region_hash
+// and must not use the cached whole-resource hash_matches.
+void find_fuzzy_texture_overrides_for_resource(ID3D11Resource *resource, TextureOverrideMatches *matches, DrawCallInfo *call_info)
+{
+	if (G->mFuzzyTextureOverrides.empty())
+		return;
+
+	Profiling::State profiling_state;
+	size_t matches_before = 0;
+	if (Profiling::mode == Profiling::Mode::SUMMARY) {
+		matches_before = matches->size();
+		Profiling::texture_override_candidates_lookup_overhead.count++;
+		Profiling::start(&profiling_state);
+	}
+
+	EnterCriticalSectionPretty(&G->mCriticalSection);
+	TextureOverrideCandidates *candidates = get_texture_override_candidates(resource);
+	if (candidates) {
+		for (TextureOverride *to : candidates->fuzzy_matches) {
+			if (matches_draw_info(to, call_info))
+				matches->push_back(to);
+		}
+	}
+	LeaveCriticalSection(&G->mCriticalSection);
+
+	if (Profiling::mode == Profiling::Mode::SUMMARY) {
+		Profiling::end(&profiling_state, &Profiling::texture_override_candidates_lookup_overhead);
+		if (matches->size() > matches_before)
+			Profiling::texture_override_candidates_lookup_overhead.hits++;
+	}
+}
+
 template <typename DescType>
 static void find_texture_overrides_for_desc(const DescType *desc, TextureOverrideMatches *matches, DrawCallInfo *call_info)
 {
 	FuzzyTextureOverrides::iterator i;
+	Profiling::State profiling_state;
+	size_t matches_before = 0;
+
+	if (Profiling::mode == Profiling::Mode::SUMMARY) {
+		matches_before = matches->size();
+		Profiling::texture_override_fuzzy_match_overhead.count++;
+		Profiling::start(&profiling_state);
+	}
 
 	for (i = G->mFuzzyTextureOverrides.begin(); i != G->mFuzzyTextureOverrides.end(); i++) {
 		if ((*i)->matches(desc) && matches_draw_info((*i)->texture_override, call_info))
 			matches->push_back((*i)->texture_override);
+	}
+
+	if (Profiling::mode == Profiling::Mode::SUMMARY) {
+		Profiling::end(&profiling_state, &Profiling::texture_override_fuzzy_match_overhead);
+		if (matches->size() > matches_before)
+			Profiling::texture_override_fuzzy_match_overhead.hits++;
 	}
 }
 
@@ -1749,54 +2184,43 @@ template void find_texture_overrides<D3D11_TEXTURE1D_DESC>(uint32_t hash, const 
 template void find_texture_overrides<D3D11_TEXTURE2D_DESC>(uint32_t hash, const D3D11_TEXTURE2D_DESC *desc, TextureOverrideMatches *matches, DrawCallInfo *call_info);
 template void find_texture_overrides<D3D11_TEXTURE3D_DESC>(uint32_t hash, const D3D11_TEXTURE3D_DESC *desc, TextureOverrideMatches *matches, DrawCallInfo *call_info);
 
-void find_texture_overrides_for_resource_desc(ID3D11Resource* resource, TextureOverrideMatches* matches, DrawCallInfo* call_info)
-{
-	D3D11_RESOURCE_DIMENSION dimension;
-	resource->GetType(&dimension);
-	switch (dimension) {
-		case D3D11_RESOURCE_DIMENSION_BUFFER:
-		{
-			ID3D11Buffer* buf = (ID3D11Buffer*)resource;
-			D3D11_BUFFER_DESC buf_desc;
-			buf->GetDesc(&buf_desc);
-			return find_texture_overrides_for_desc(&buf_desc, matches, call_info);
-		}
-		case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
-		{
-			ID3D11Texture1D* tex1d = (ID3D11Texture1D*)resource;
-			D3D11_TEXTURE1D_DESC tex1d_desc;
-			tex1d->GetDesc(&tex1d_desc);
-			return find_texture_overrides_for_desc(&tex1d_desc, matches, call_info);
-		}
-		case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
-		{
-			ID3D11Texture2D* tex2d = (ID3D11Texture2D*)resource;
-			D3D11_TEXTURE2D_DESC tex2d_desc;
-			tex2d->GetDesc(&tex2d_desc);
-			return find_texture_overrides_for_desc(&tex2d_desc, matches, call_info);
-		}
-		case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
-		{
-			ID3D11Texture3D* tex3d = (ID3D11Texture3D*)resource;
-			D3D11_TEXTURE3D_DESC tex3d_desc;
-			tex3d->GetDesc(&tex3d_desc);
-			return find_texture_overrides_for_desc(&tex3d_desc, matches, call_info);
-		}
-	}
-}
-
 void find_texture_overrides_for_resource(ID3D11Resource *resource, TextureOverrideMatches *matches, DrawCallInfo *call_info)
 {
-	find_texture_overrides_for_resource_by_hash(resource, matches, call_info);
+	if (G->mTextureOverrideMap.empty() && G->mFuzzyTextureOverrides.empty())
+		return;
 
-	// Allow fuzzy matches to be processed even when exact matches exist
-	//if (!matches->empty()) {
-	//	// If we got a result it was matched by hash - that's an exact
-	//	// match and we don't process any fuzzy matches
-	//	return;
-	//}
+	Profiling::State profiling_state;
+	size_t matches_before = 0;
+	if (Profiling::mode == Profiling::Mode::SUMMARY) {
+		matches_before = matches->size();
+		Profiling::texture_override_candidates_lookup_overhead.count++;
+		Profiling::start(&profiling_state);
+	}
 
-	find_texture_overrides_for_resource_desc(resource, matches, call_info);
+	// Hash matches first, then fuzzy matches, as the uncached lookup did.
+	// Resources without handle info (custom resources, back buffer, shared
+	// resources) have no candidates and match nothing:
+	EnterCriticalSectionPretty(&G->mCriticalSection);
+	TextureOverrideCandidates *candidates = get_texture_override_candidates(resource);
+	if (candidates) {
+		if (candidates->hash_matches) {
+			for (TextureOverride &to : *candidates->hash_matches) {
+				if (matches_draw_info(&to, call_info))
+					matches->push_back(&to);
+			}
+		}
+		for (TextureOverride *to : candidates->fuzzy_matches) {
+			if (matches_draw_info(to, call_info))
+				matches->push_back(to);
+		}
+	}
+	LeaveCriticalSection(&G->mCriticalSection);
+
+	if (Profiling::mode == Profiling::Mode::SUMMARY) {
+		Profiling::end(&profiling_state, &Profiling::texture_override_candidates_lookup_overhead);
+		if (matches->size() > matches_before)
+			Profiling::texture_override_candidates_lookup_overhead.hits++;
+	}
 }
 
 bool TextureOverrideLess(const struct TextureOverride &lhs, const struct TextureOverride &rhs)
@@ -1894,7 +2318,7 @@ void RegionHashesCache::Invalidate(UINT start, UINT end)
 		return;
 
 	UINT end_page = (end - 1) / PAGE_SIZE;
-	end_page = min(end_page, page_versions.size() - 1);
+	end_page = std::min(end_page, (UINT)page_versions.size() - 1);
 
 	if (start_page > end_page)
 		return;
@@ -2018,76 +2442,265 @@ uint32_t ResourceHandleInfo::GetCachedRegionHash(const RegionHashKeyL2& key)
 	return region_hashes_cache->Get(key);
 }
 
+void ResourceHandleInfo::InitializeSubresourceTracking(UINT mipLevels, UINT arraySize, bool dataUploaded)
+{
+	mip_levels = mipLevels;
+	array_size = arraySize;
+
+	resource_generation = 0;
+
+	const UINT subresource_count = mipLevels * arraySize;
+
+	subresource_generations.assign(subresource_count, 0);
+
+	if (dataUploaded && subresource_count > 0) {
+		// Treat initial data as one resource-generation event.
+		++resource_generation;
+		std::fill(subresource_generations.begin(), subresource_generations.end(), resource_generation);
+	}
+}
+
+void ResourceHandleInfo::ProcessSubresourceUpdate(UINT subresource, bool fullSubresource, bool discard)
+{
+	if (mip_levels == 0 || subresource >= subresource_generations.size())
+		return;
+
+	const bool wasInitialized = subresource_generations[subresource] != 0;
+
+	// Every update/discard is a new generation event.
+	// Never reset this counter.
+	++resource_generation;
+
+	// With discard, previous resource contents are no longer guaranteed.
+	if (discard)
+		std::fill(subresource_generations.begin(), subresource_generations.end(), 0);
+
+	// A full upload initializes the destination subresource.
+	// A partial non-discard update preserves initialization
+	// only if the subresource was already initialized.
+	if (fullSubresource || (!discard && wasInitialized))
+		subresource_generations[subresource] = resource_generation;
+}
+
+void ResourceHandleInfo::ProcessResourceCopy(const ResourceHandleInfo* srcInfo)
+{
+	if (mip_levels == 0)
+		return;
+
+	// A CopyResource operation is one generation event for the destination.
+	++resource_generation;
+
+	const size_t count = subresource_generations.size();
+
+	// If the source isn't tracked, or its subresource layout doesn't match,
+	// we cannot reliably determine which destination subresources are valid.
+	if (!srcInfo ||
+		srcInfo->mip_levels != mip_levels ||
+		srcInfo->array_size != array_size ||
+		srcInfo->subresource_generations.size() != count)
+	{
+		std::fill(subresource_generations.begin(), subresource_generations.end(), 0);
+	}
+	else
+	{
+		// Copy initialization state, not generation numbers.
+		// Every initialized destination subresource was updated by this copy.
+		for (size_t i = 0; i < count; ++i)
+		{
+			subresource_generations[i] = srcInfo->subresource_generations[i] != 0 ? resource_generation : 0;
+		}
+	}
+}
+
+void ResourceHandleInfo::ProcessSubresourceCopy(UINT dstSubresource, bool sourceInitialized, bool fullDestinationSubresource, bool discard)
+{
+	if (mip_levels == 0 || dstSubresource >= subresource_generations.size())
+		return;
+
+	const bool wasInitialized = IsSubresourceUploaded(dstSubresource);
+
+	// One generation event per copy operation.
+	++resource_generation;
+
+	// Discard can invalidate contents outside the copied region, including other subresources.
+	if (discard)
+		std::fill(subresource_generations.begin(), subresource_generations.end(), 0);
+
+	if (sourceInitialized && (fullDestinationSubresource || (!discard && wasInitialized)))
+		subresource_generations[dstSubresource] = resource_generation;
+	else if (!sourceInitialized)
+		subresource_generations[dstSubresource] = 0;
+}
+
+void ResourceHandleInfo::ProcessGenerateMips(UINT mostDetailedMip, UINT viewMipLevels, UINT firstArraySlice, UINT viewArraySize)
+{
+	if (mip_levels == 0 ||
+		mostDetailedMip >= mip_levels ||
+		firstArraySlice >= array_size)
+		return;
+
+	// UINT_MAX means all remaining mip levels / array slices.
+	const UINT availableMips = mip_levels - mostDetailedMip;
+	const UINT availableSlices = array_size - firstArraySlice;
+
+	viewMipLevels = (viewMipLevels == UINT_MAX) ? availableMips : (std::min)(viewMipLevels, availableMips);
+
+	viewArraySize = (viewArraySize == UINT_MAX) ? availableSlices : (std::min)(viewArraySize, availableSlices);
+
+	// Nothing to generate if the view contains only one mip.
+	if (viewMipLevels <= 1 || viewArraySize == 0)
+		return;
+
+	// One generation event for the entire GenerateMips operation.
+	++resource_generation;
+
+	for (UINT slice = firstArraySlice; slice < firstArraySlice + viewArraySize; ++slice)
+	{
+		const UINT sourceSubresource = D3D11CalcSubresource(mostDetailedMip, slice, mip_levels);
+
+		// Generated mips are only considered initialized when
+		// their source mip was already initialized.
+		const bool sourceInitialized = subresource_generations[sourceSubresource] != 0;
+
+		// The source mip itself is unchanged.
+		for (UINT mip = mostDetailedMip + 1; mip < mostDetailedMip + viewMipLevels; ++mip)
+		{
+			const UINT subresource = D3D11CalcSubresource(mip, slice, mip_levels);
+			subresource_generations[subresource] = sourceInitialized ? resource_generation : 0;
+		}
+	}
+}
+
+bool ResourceHandleInfo::IsSubresourceUploaded(UINT subresource) const
+{
+	return subresource < subresource_generations.size() && subresource_generations[subresource];
+}
+
+uint64_t ResourceHandleInfo::GetSubresourceGeneration(UINT subresource) const
+{
+	return subresource < subresource_generations.size() ? subresource_generations[subresource] : 0;
+}
+
+UINT ResourceHandleInfo::GetSubresourceIndex(UINT mip, UINT arraySlice) const
+{
+	if (mip >= mip_levels || arraySlice >= array_size)
+		return UINT_MAX;
+
+	return D3D11CalcSubresource(mip, arraySlice, mip_levels);
+}
+
+UINT ResourceHandleInfo::FindOptimalMip(const D3D11_TEXTURE2D_DESC& desc, UINT min_mip_size, uint64_t min_generation)
+{
+	if (desc.ArraySize != 1 || desc.SampleDesc.Count != 1 || desc.MipLevels == 0)
+		return UINT_MAX;
+
+	for (UINT i = 0; i < desc.MipLevels; ++i)
+	{
+		// Search from smallest to largest, or largest to smallest.
+		const UINT mip = min_mip_size ? desc.MipLevels - 1 - i : i;
+
+		// Enforce minimum side length only when preferring smaller mips.
+		// Mip 0 is always eligible as a fallback.
+		if (min_mip_size && mip != 0)
+		{
+			const UINT width = (std::max)(1u, desc.Width >> mip);
+			const UINT height = (std::max)(1u, desc.Height >> mip);
+
+			if ((std::min)(width, height) < min_mip_size)
+				continue;
+		}
+
+		const UINT subresource = D3D11CalcSubresource(mip, 0, desc.MipLevels);
+		const uint64_t generation = GetSubresourceGeneration(subresource);
+
+		// Skip mip without uploaded data or below required generation.
+		if (!generation || (min_generation && generation < min_generation))
+			continue;
+
+		return mip;
+	}
+
+	return UINT_MAX;
+}
+
 // Helper function that clears region hash cache for a specific D3D resource.
 // Used when the underlying resource contents may have changed.
 void ClearResourceRegionHashCache(ID3D11Resource* resource)
 {
-	EnterCriticalSectionPretty(&G->mCriticalSection);
+	CriticalSectionGuard(&G->mCriticalSection);
 	ResourceHandleInfo* info = GetResourceHandleInfo(resource);
-	if (!info) {
-		LeaveCriticalSection(&G->mCriticalSection);
+	if (!info)
 		return;
-	}
 	info->ClearDataCache();
-	LeaveCriticalSection(&G->mCriticalSection);
 }
 
 // Creates a CPU-readable snapshot of the buffer contents and stores it
 // in handle_info->cached_data. The snapshot is taken through a staging
 // resource so the GPU buffer can be safely read by the CPU.
-static bool CacheBufferData(ID3D11DeviceContext* context, ID3D11Buffer* buffer, ResourceHandleInfo* handle_info)
+static bool CacheBufferData(HackerContext* context, ID3D11Buffer* buffer, ResourceHandleInfo* handle_info)
 {
 	// WARNING: Everything below may cause GPU/CPU sync and stall.
 	// This is the slow path and should be rare.
 
-	ID3D11Device* dev = NULL;
-	context->GetDevice(&dev);
-	if (!dev)
-		return false;
+	ID3D11DeviceContext* mOrigContext1 = context->GetPassThroughOrigContext1();
 
-	// Query the buffer description so we know its size and properties.
+	// Query the buffer size.
 	D3D11_BUFFER_DESC desc;
 	buffer->GetDesc(&desc);
 
-	// Create a staging buffer with CPU read access.
-	// This allows copying GPU memory into a CPU-readable resource.
-	D3D11_BUFFER_DESC stagingDesc = desc;
-	stagingDesc.Usage = D3D11_USAGE_STAGING;
-	stagingDesc.BindFlags = 0;
-	stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-	stagingDesc.MiscFlags = 0;
+	// Prevent caching if it's not enabled for any of this buffer's bind flags.
+	if ((desc.BindFlags & (D3D11_BIND_FLAG)G->cache_resource_data) == 0)
+		return false;
 
-	ID3D11Buffer* staging = NULL;
-	LockResourceCreationMode();
-	HRESULT hr = dev->CreateBuffer(&stagingDesc, NULL, &staging);
-	UnlockResourceCreationMode();
-	if (FAILED(hr)) {
-		dev->Release();
+	// Acquire a cached staging buffer. Buffers are pooled by size and reused
+	// across calls to avoid repeated CreateBuffer() overhead.
+	ID3D11Buffer* staging = context->GetReadbackBuffer(desc.ByteWidth);
+
+	if (!staging) {
+		LogInfo("CacheBufferData: Failed to acquire staging buffer\n");
+		return false;
+	}
+
+	// Allocate a CPU-owned copy. The mapped staging memory becomes invalid
+	// after Unmap(), so the contents must be copied before releasing it.
+	void* copy = malloc(desc.ByteWidth);
+	if (!copy) {
+		LogInfo("CacheBufferData: Out of memory\n");
 		return false;
 	}
 
 	// Copy the original GPU buffer contents into the staging buffer.
-	context->CopyResource(staging, buffer);
+	// Copy only the valid region. Staged destination buffer can be larger than source.
+	D3D11_BOX box = {};
+	box.left = 0;
+	box.right = desc.ByteWidth;
+	box.top = 0;
+	box.bottom = 1;
+	box.front = 0;
+	box.back = 1;
 
+	mOrigContext1->CopySubresourceRegion(staging, 0, 0, 0, 0, buffer, 0, &box);
+
+	// Map the staging buffer for CPU readback.
 	D3D11_MAPPED_SUBRESOURCE mapped;
+	HRESULT hr = context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped);
 
-	// Map the staging buffer so the CPU can read its contents.
-	hr = context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped);
 	if (FAILED(hr)) {
-		staging->Release();
-		dev->Release();
+		LogInfo("CacheBufferData: Map(D3D11_MAP_READ) failed (hr=0x%08X)\n", hr);
+		free(copy);
 		return false;
 	}
+
+	// Preserve the contents before unmapping the staging resource.
+	memcpy(copy, mapped.pData, desc.ByteWidth);
+
+	context->Unmap(staging, 0);
 
 	// Store a CPU copy of the entire buffer so region hashes can be
 	// computed without re-mapping the resource multiple times.
 	EnterCriticalSectionPretty(&G->mCriticalSection);
-	handle_info->SetDataCache(mapped.pData, desc.ByteWidth);
+	handle_info->SetDataCache(copy, desc.ByteWidth);
 	LeaveCriticalSection(&G->mCriticalSection);
-
-	context->Unmap(staging, 0);
-	staging->Release();
-	dev->Release();
 
 	//handle_info->cached_data_hash = crc32c_hw(0, handle_info->cached_data, handle_info->cached_data_size);
 	//LogInfo("Fallback CacheBufferData size=%d, hash=%08lx, data_hash=%08lx, pResource=0x%p\n", desc.ByteWidth, handle_info->hash, handle_info->cached_data_hash, buffer);
@@ -2143,7 +2756,7 @@ void ClearRegionHashesGlobalCache()
 // Returns a CRC32 hash for a specific region of the buffer.
 // The hash is cached per offset to avoid recomputing it for repeated draw calls.
 // When `custom_resource` is supplied, it's used instead of a `buffer` as input.
-uint32_t GetRegionHash(ID3D11DeviceContext* context, ID3D11Buffer* buffer, UINT offset, UINT size, CustomResource* custom_resource)
+uint32_t GetRegionHash(HackerContext* context, ID3D11Buffer* buffer, UINT offset, UINT size, CustomResource* custom_resource)
 {
 	if (!context || !buffer || !size) {
 		return 0;
@@ -2291,60 +2904,86 @@ uint32_t HashUnsigned32(uint32_t u)
 	return u;
 }
 
+// Number of bits allocated to each axis.
+constexpr uint32_t X_BITS = 12; // Points to the right.
+constexpr uint32_t Y_BITS = 8;  // Points straight up.
+constexpr uint32_t Z_BITS = 12; // Points away from the camera (depth increases deeper into the screen).
+
+constexpr uint32_t X_MASK = (1u << X_BITS) - 1; // 4095
+constexpr uint32_t Y_MASK = (1u << Y_BITS) - 1; // 255
+constexpr uint32_t Z_MASK = (1u << Z_BITS) - 1; // 4095
+
+constexpr uint32_t X_SIZE = 1u << X_BITS; // 4096
+constexpr uint32_t Y_SIZE = 1u << Y_BITS; // 256
+constexpr uint32_t Z_SIZE = 1u << Z_BITS; // 4096
+
+constexpr uint32_t X_SHIFT = Y_BITS + Z_BITS;
+constexpr uint32_t Y_SHIFT = Z_BITS;
+constexpr uint32_t Z_SHIFT = 0;
+
 // Quantizes XYZ coords to grid cells.
 inline int32_t WorldToCell(float v, float cell_size)
 {
 	return (int32_t)std::floor(v / cell_size);
 }
 
-// Wraps coordinate around, forcing it to stay within 1024x1024x1024 cells grid. 
-inline uint32_t WrapCellCoord(int32_t c)
+// Wraps coordinate into the representable range for a given axis, forcing it to stay within 4096x256x4096 cells grid. 
+// Coordinates are stored modulo the axis size, effectively treating the grid as a torus along each dimension.
+inline uint32_t WrapCellCoord(int32_t c, uint32_t mask)
 {
-	return (uint32_t)c & 1023;
+    return static_cast<uint32_t>(c) & mask;
 }
 
-// Converts world position to cell position and packs it to UINT32.
+// Converts world position to grid cell coordinates and packs them into a 32-bit unsigned integer.
+// X and Z receive more bits because most scenes span a much larger horizontal area than vertical height.
+// Layout: [ X:12 bits ][ Y:8 bits ][ Z:12 bits ]
 uint32_t PackCellCoords(float x, float y, float z, float cell_size)
 {
-    return (WrapCellCoord(WorldToCell(x, cell_size)) << 20) | // 10 bit X (2 ^ 10 = 1024)
-		   (WrapCellCoord(WorldToCell(y, cell_size)) << 10) | // 10 bit Y (2 ^ 10 = 1024)
-		    WrapCellCoord(WorldToCell(z, cell_size));		  // 10 bit Z (2 ^ 10 = 1024)
+    return (WrapCellCoord(WorldToCell(x, cell_size), X_MASK) << X_SHIFT) |
+           (WrapCellCoord(WorldToCell(y, cell_size), Y_MASK) << Y_SHIFT) |
+            WrapCellCoord(WorldToCell(z, cell_size), Z_MASK);
 }
 
-// Unpacks packed cell position back into 0-1023 range uints for distance calculations.
+// Unpacks packed grid coordinates back into their wrapped integer ranges:
+//   X: 0..4095, Y: 0..255, Z: 0..4095
 GridPos UnpackCellCoords(uint32_t packed)
 {
 	return {
-		(packed >> 20) & 1023,
-		(packed >> 10) & 1023,
-		 packed & 1023
+		(packed >> (Y_BITS + Z_BITS)) & X_MASK,
+		(packed >> Z_BITS) & Y_MASK,
+		 packed & Z_MASK
 	};
 }
 
+// Computes the shortest wrapped distance between two coordinates along a single axis.
+template <uint32_t Size>
 inline uint32_t AxisDistance(uint32_t a, uint32_t b)
 {
 	uint32_t d = (a > b) ? (a - b) : (b - a);
 
-	// Wrap around the torus
-	return min(d, 1024 - d);
+	// Wrap around the torus.
+	uint32_t wrapped = Size - d;
+	return d < wrapped ? d : wrapped;
 }
 
-// Chebyshev distance is used to measure movement in grid cells.
-// Allows diagonal movement to have the same weight as movement along axis.
-// 0 0 => 0 1 => distance == 1
-// 1 0    0 0
+// Computes Chebyshev distance between two packed grid positions.
+// Diagonal movement has the same cost as axis-aligned movement:
+//   0 0      0 1
+//   1 0  ->  0 0
+//         ^- Chebyshev Distance == 1.
 uint32_t SpatialDistanceChebyshev(const GridPos& a, const GridPos& b)
 {
-	uint32_t dx = AxisDistance(a.x, b.x);
-	uint32_t dy = AxisDistance(a.y, b.y);
-	uint32_t dz = AxisDistance(a.z, b.z);
+	uint32_t dx = AxisDistance<X_SIZE>(a.x, b.x);
+	uint32_t dy = AxisDistance<Y_SIZE>(a.y, b.y);
+	uint32_t dz = AxisDistance<Z_SIZE>(a.z, b.z);
 
-	return max(dx, max(dy, dz));
+	return (std::max)(dx, (std::max)(dy, dz));
 }
 
-// Returns a spatial hash of world position (essentially its quantized 30-bit representation).
+// Returns the packed 4096x256x4096 cell grid coordinates corresponding to the world position.
+// The packed value can be compared directly for cell equality and stored in single 32-bit container.
 // When `custom_resource` is supplied, it's used instead of a `buffer` as input.
-uint32_t GetSpatialHash(ID3D11DeviceContext* context, ID3D11Buffer* buffer, UINT offset_x, UINT offset_y, UINT offset_z, float cell_size, CustomResource* custom_resource)
+uint32_t GetSpatialHash(HackerContext* context, ID3D11Buffer* buffer, UINT offset_x, UINT offset_y, UINT offset_z, float cell_size, CustomResource* custom_resource)
 {
 	if (!context || !buffer) {
 		return 0;
@@ -2400,7 +3039,7 @@ uint32_t GetSpatialHash(ID3D11DeviceContext* context, ID3D11Buffer* buffer, UINT
 	}
 
 	// Calculate the minimal buffer size required to fit requested X Y Z offsets.
-	UINT min_buffer_size = max(offset_x, offset_y, offset_z) * 4 + 4;
+	UINT min_buffer_size = std::max({offset_x, offset_y, offset_z}) * 4 + 4;
 
 	// Ensure upper bound does not exceed buffer size.
 	if (min_buffer_size >= handle_info->cached_data_size) {
@@ -2426,4 +3065,126 @@ uint32_t GetSpatialHash(ID3D11DeviceContext* context, ID3D11Buffer* buffer, UINT
 	//LogInfo("GetSpatialHash: New hash: frame=%d, hash=%08lx, x=%.3f, y=%.3f, z=%.3f, full_hash=%08lx, pResource=0x%p, cache_size=%d\n", G->frame_no, hash, data[offset_x], data[offset_y], data[offset_z], handle_info->hash, buffer, handle_info->region_hashes_cache->GetSize());
 
 	return hash;
+}
+
+// Returns a 64-bit difference hash (dHash) for a Texture2D resource.
+// The hash is cached per resource and generation to avoid redundant GPU computations.
+// Selects an appropriate mip level based on the preferred size and available texture data.
+// - When `rehash_updated_mip` is enabled, the hash is recalculated using the latest updated mip.
+// - When `view` is supplied, its format is used for shader resource sampling.
+bool GetDhash(HackerContext* context, ID3D11Resource* resource, UINT prefer_mip_size, bool rehash_updated_mip, uint64_t& out_hash, ID3D11View* view)
+{
+	out_hash = 0;
+
+	if (!context || !resource)
+		return false;
+
+	D3D11_RESOURCE_DIMENSION dimension;
+	resource->GetType(&dimension);
+
+	if (dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+		return false;
+
+	auto* texture = static_cast<ID3D11Texture2D*>(resource);
+
+	D3D11_TEXTURE2D_DESC desc{};
+	texture->GetDesc(&desc);
+
+	DXGI_FORMAT format = desc.Format;
+
+	// Prefer the format of the actual SRV (may be required for typeless resources and sRGB views).
+	if (view)
+	{
+		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc;
+		static_cast<ID3D11ShaderResourceView*>(view)->GetDesc(&srvDesc);
+		format = srvDesc.Format;
+	}
+
+	UINT mip_level = UINT_MAX;
+
+	ResourceHandleInfo* handle_info = nullptr;
+
+	bool has_resource_dhash = false;
+
+	// Check the cache and select a mip while holding the global lock.
+	{
+		CriticalSectionGuard(&G->mCriticalSection);
+
+		handle_info = GetResourceHandleInfo(resource);
+
+		if (handle_info)
+		{
+			if (handle_info->dhash_generation == handle_info->resource_generation && handle_info->dhash_generation != 0)
+			{
+				// Use cached dhash. Same generation means there were no data uploads to texture resource since last calculation.
+				out_hash = handle_info->dhash;
+				has_resource_dhash = true;
+			}
+			else
+			{
+				// By default, calculate dhash only if it wasn't calculated yet.
+				bool compute_dhash = handle_info->dhash_generation == 0;
+				uint64_t min_mip_generation = 0;
+
+				// If requested, recalculate a cached dHash if new texture data was uploaded to any mip level.
+				if (!compute_dhash)
+				{
+					compute_dhash = rehash_updated_mip;
+					// Request the latest updated mip.
+					if (compute_dhash)
+						min_mip_generation = handle_info->resource_generation;
+				}
+
+				if (!compute_dhash)
+					handle_info->dhash_generation = handle_info->resource_generation;
+				else
+					mip_level = handle_info->FindOptimalMip(desc, prefer_mip_size, min_mip_generation);
+			}
+		}
+	}
+
+	// Compute outside the global critical section.
+	if (!has_resource_dhash && handle_info && mip_level != UINT_MAX)
+	{
+		HRESULT hr = context->ComputeDHash(texture, mip_level, format, out_hash);
+
+		if (FAILED(hr))
+		{
+			LogOverlayW(LOG_WARNING, L"DHash calculation failed. mip=%u, hr=0x%08X\n", mip_level, hr);
+
+			return false;
+		}
+
+		has_resource_dhash = true;
+
+		// Store the computed hash.
+		{
+			CriticalSectionGuard(&G->mCriticalSection);
+
+			handle_info = GetResourceHandleInfo(resource);
+
+			if (handle_info)
+			{
+				handle_info->dhash = out_hash;
+				handle_info->dhash_generation = handle_info->resource_generation;
+				handle_info->dhash_mip_level = mip_level;
+			}
+		}
+	}
+
+	return true;
+}
+
+unsigned HammingDistance(uint64_t a, uint64_t b)
+{
+	// Treat an all-zero dHash as maximally different from any non-zero dHash.
+	// A zero dHash is produced when:
+	// * All 64 luminance comparison operations produce zero bits.
+	// * The flat-color fallback produces an all-zero RGBA value.
+	// This safeguard prevents false near-matches between zero-hash images
+	// and non-zero hashes that differ in only a few bits.
+	if ((a == 0) != (b == 0))
+		return 64;
+
+	return static_cast<unsigned>(__popcnt64(a ^ b));
 }

@@ -20,6 +20,7 @@
 
 #include "vector"
 #include <locale>
+#include <cmath>
 
 #define INI_FILENAME L"d3dx.ini"
 
@@ -63,12 +64,14 @@ static Section CommandListSections[] = {
 static Section RegularSections[] = {
 	{L"Pool", true},
 	{L"Resource", true},
+	{L"Filter", true},
 	{L"Key", true},
 	{L"Include", true}, // Prefix so that it may be namespaced to allow included files to include more files with relative paths
 	{L"Preset", true},
 	{L"Hunting", false},
 	{L"Logging", false},
 	{L"System", false},
+	{L"Input", false},
 	{L"Device", false},
 	{L"Rendering", false},
 	{L"Loader", false},
@@ -215,6 +218,7 @@ struct IniSection {
 typedef std::map<wstring, IniSection, WStringInsensitiveLess> IniSections;
 
 IniSections ini_sections;
+std::unordered_set<wstring> recursive_includes;
 
 // Returns an iterator to the first element in a set that does not begin with
 // prefix in a case insensitive way. Combined with set::lower_bound, this can
@@ -237,21 +241,15 @@ static IniSections::iterator prefix_upper_bound(IniSections &sections, wstring &
 // eyes may be focussed elsewhere and may miss the notification message[s].
 static bool ini_warned = false;
 #define IniWarning(fmt, ...) do { \
-	if (G->gShowWarnings) { \
-		ini_warned = true; \
-		LogOverlay(LOG_WARNING, fmt, __VA_ARGS__); \
-	} \
+	ini_warned = true; \
+	LogOverlay(LOG_WARNING, fmt, __VA_ARGS__); \
 } while (0)
 #define IniWarningW(fmt, ...) do { \
-	if (G->gShowWarnings) { \
-		ini_warned = true; \
-		LogOverlayW(LOG_WARNING, fmt, __VA_ARGS__); \
-	} \
+	ini_warned = true; \
+	LogOverlayW(LOG_WARNING, fmt, __VA_ARGS__); \
 } while (0)
 #define IniWarningBeep() do { \
-	if (G->gShowWarnings) { \
-		ini_warned = true; \
-	} \
+	ini_warned = true; \
 } while (0)
 
 static void emit_ini_warning_tone()
@@ -259,7 +257,13 @@ static void emit_ini_warning_tone()
 	if (!ini_warned)
 		return;
 	ini_warned = false;
-	BeepFailure();
+	if (G->gShowWarnings)
+		BeepFailure();
+}
+
+inline wchar_t ascii_tolower(wchar_t c)
+{
+	return (c >= L'A' && c <= L'Z') ? c + (L'a' - L'A') : c;
 }
 
 static bool get_namespaced_section_name(const wstring *section, const wstring *ini_namespace, wstring *ret)
@@ -283,10 +287,12 @@ bool get_namespaced_section_name_lower(const wstring *section, const wstring *in
 	return rc;
 }
 
-wstring get_namespaced_var_name_lower(const wstring var, const wstring *ini_namespace)
+wstring get_namespaced_var_name_lower(const wstring& low_name, const wstring* ini_namespace)
 {
-	wstring ret = wstring(L"$\\") + *ini_namespace + wstring(L"\\") + var.substr(1);
-	std::transform(ret.begin(), ret.end(), ret.begin(), ::towlower);
+	wstring ret = L"$\\" + *ini_namespace + L'\\';
+	auto namespace_begin = ret.begin() + 2;  // Skip "$\\"
+	std::transform(namespace_begin, namespace_begin + ini_namespace->size(), namespace_begin, ::towlower);
+	ret.append(low_name, 1, wstring::npos);
 	return ret;
 }
 
@@ -361,16 +367,16 @@ static bool get_namespaced_section_path(const wchar_t *section, wstring *ret)
 
 static void ParseIniSectionLine(wstring *wline, wstring *section,
 		int *warn_duplicates, bool *warn_lines_without_equals,
-		IniSectionVector **section_vector, const wstring *ini_namespace,
+		IniSection **section_entry, const wstring *ini_namespace,
 		const wstring *ini_path)
 {
 	bool allow_duplicate_sections = false;
 	size_t first, last;
-	bool inserted;
 	bool namespaced_section = false;
 
 	*warn_duplicates = 1;
 	*warn_lines_without_equals = true;
+	*section_entry = NULL;
 
 	// To match the behaviour of GetPrivateProfileString, we use up until
 	// the first ] as the section name. If there is no ] character, we use
@@ -411,29 +417,30 @@ static void ParseIniSectionLine(wstring *wline, wstring *section,
 	// key matches, which would have to be handled elsewhere.  For now,
 	// continue warning about duplicate sections and match the old
 	// behaviour.
-	inserted = ini_sections.emplace(*section, IniSection{}).second;
-	if (!inserted && !allow_duplicate_sections) {
+	// the behaviour of GetPrivateProfileString.
+	std::pair<IniSections::iterator, bool> result = ini_sections.emplace(*section, IniSection{});
+
+	if (!result.second && !allow_duplicate_sections) {
 		IniWarningW(L"Duplicate section found\n - [%ls]\n", section->c_str());
 		section->clear();
-		*section_vector = NULL;
 		return;
 	}
 
-	*section_vector = &ini_sections[*section].kv_vec;
+	IniSection* entry = &result.first->second;
+	*section_entry = entry;
 
 	// Record the namespace so we can use it later when looking up any
 	// referenced sections. Only for namespaced sections, not global
 	// sections:
 	if (namespaced_section) {
-		ini_sections[*section].ini_namespace = *ini_namespace;
+		entry->ini_namespace = *ini_namespace;
 		if (*ini_path != *ini_namespace)
-			ini_sections[*section].ini_path = *ini_path;
+			entry->ini_path = *ini_path;
 	}
 
 	// Sections that utilise a command list are allowed to have duplicate
 	// keys, while other sections are not. The command list parser will
-	// still check for duplicate keys that are not part of the command
-	// list.
+	// still check for duplicate keys that are not part of the command list.
 	if (IsCommandListSection(section->c_str())) {
 		if (*warn_duplicates == 1)
 			*warn_duplicates = 0;
@@ -504,13 +511,13 @@ static bool ParseIniPreamble(wstring *wline, wstring *ini_namespace)
 
 static void ParseIniKeyValLine(wstring *wline, wstring *section,
 		int warn_duplicates, bool warn_lines_without_equals,
-		IniSectionVector *section_vector, const wstring *ini_namespace)
+		IniSection *section_entry, const wstring *ini_namespace)
 {
 	size_t first, last, delim;
 	wstring key, val;
 	bool inserted;
 
-	if (section->empty() || section_vector == NULL) {
+	if (section->empty() || section_entry == NULL) {
 		IniWarningW(L"Entry outside of section: %ls\n - [%ls]\n", wline->c_str(), ini_namespace->c_str());
 		return;
 	}
@@ -522,6 +529,7 @@ static void ParseIniKeyValLine(wstring *wline, wstring *section,
 		last = wline->find_last_not_of(L" \t", delim - 1);
 		key = wline->substr(0, last + 1);
 		first = wline->find_first_not_of(L" \t", delim + 1);
+
 		if (first != wline->npos)
 			val = wline->substr(first);
 		else {
@@ -532,16 +540,13 @@ static void ParseIniKeyValLine(wstring *wline, wstring *section,
 		if (warn_duplicates == 2) {
 			// Recursively loaded config files are permitted to
 			// override values from the main d3dx.ini:
-			ini_sections.at(*section).kv_map[key] = val;
+			section_entry->kv_map[key] = val;
 		} else {
-			// We use "at" on the sections to access an existing
-			// section (alternatively we could use the [] operator
-			// to permit it to be created if it doesn't exist), but
-			// we use emplace within the section so that only the
-			// first item with a given key is inserted to match the
-			// behaviour of GetPrivateProfileString for duplicate
-			// keys within a single section:
-			inserted = ini_sections.at(*section).kv_map.emplace(key, val).second;
+			// Only the first item with a given key is inserted to
+			// match the behaviour of GetPrivateProfileString for
+			// duplicate keys within a single section:
+			inserted = section_entry->kv_map.emplace(key, val).second;
+
 			if ((warn_duplicates == 1) && !inserted && !whitelisted_duplicate_key(section->c_str(), key.c_str())) {
 				IniWarningW(L"Duplicate key found: %ls\n - [%ls] @ [%ls]\n", key.c_str(), section->c_str(), ini_namespace->c_str());
 			}
@@ -557,15 +562,19 @@ static void ParseIniKeyValLine(wstring *wline, wstring *section,
 		}
 	}
 
-	section_vector->emplace_back(key, val, *wline, *ini_namespace);
+	section_entry->kv_vec.emplace_back(key, val, *wline, *ini_namespace);
 }
 
 static void ParseIniStream(wistream *stream, const wstring *_ini_namespace)
 {
 	string aline;
 	wstring wline, section, ini_path;
+
 	size_t first, last;
+	size_t line_start = 0;
 	IniSectionVector *section_vector = NULL;
+	IniSection* section_entry = NULL;
+
 	int warn_duplicates = 1;
 	bool warn_lines_without_equals = true;
 	wstring ini_namespace;
@@ -606,7 +615,7 @@ static void ParseIniStream(wistream *stream, const wstring *_ini_namespace)
 			preamble = false;
 			ParseIniSectionLine(&wline, &section, &warn_duplicates,
 					    &warn_lines_without_equals,
-					    &section_vector, &ini_namespace,
+					    &section_entry, &ini_namespace,
 					    &ini_path);
 			continue;
 		}
@@ -618,7 +627,7 @@ static void ParseIniStream(wistream *stream, const wstring *_ini_namespace)
 		}
 
 		ParseIniKeyValLine(&wline, &section, warn_duplicates,
-				   warn_lines_without_equals, section_vector,
+				   warn_lines_without_equals, section_entry,
 				   &ini_namespace);
 	}
 }
@@ -851,6 +860,21 @@ void GetIniSection(IniSectionVector **key_vals, const wchar_t *section)
 	return _GetIniSection(&ini_sections, key_vals, section);
 }
 
+const std::wstring& GetIniSectionNamespace(const wchar_t* section)
+{
+	auto it = ini_sections.find(section);
+
+	if (it != ini_sections.end() && !it->second.ini_namespace.empty())
+		return it->second.ini_namespace;
+
+	return G->gDefaultNamespace;
+}
+
+const std::wstring& GetIniNamespace(const wchar_t* section, const wstring* override)
+{
+	return override ? *override : GetIniSectionNamespace(section);
+}
+
 // This emulates the behaviour of the old GetPrivateProfileString API to
 // facilitate switching to our own ini parser. Later we might consider changing
 // the return values (e.g. return found/not found instead of string length),
@@ -976,6 +1000,7 @@ int GetIniStringAndLog(const wchar_t *section, const wchar_t *key,
 
 	return rc;
 }
+
 static bool GetIniStringAndLog(const wchar_t *section, const wchar_t *key,
 		const wchar_t *def, std::string *ret)
 {
@@ -987,144 +1012,285 @@ static bool GetIniStringAndLog(const wchar_t *section, const wchar_t *key,
 	return rc;
 }
 
-static float GetIniConstant(const wchar_t* section, const wchar_t* val, bool* found)
+const wstring* GetIniWstring(const wchar_t* section, const wchar_t* key)
 {
-	if (!val || val[0] != L'$') {
-		if (found)
-			*found = false;
-		return 0;
-	}
+	auto section_it = ini_sections.find(section);
+	if (section_it == ini_sections.end())
+		return nullptr;
 
-	wstring var_name(val);
-	wstring ini_namespace = ini_sections[section].ini_namespace;
+	auto value_it = section_it->second.kv_map.find(key);
+	if (value_it == section_it->second.kv_map.end())
+		return nullptr;
 
-	CommandListVariables::iterator var = command_list_globals.find(get_namespaced_var_name_lower(var_name, &ini_namespace));
-
-	if (var == command_list_globals.end()) {
-		IniWarningW(L"Constant variable %ls is not defined!\n - [%ls] @ [%ls]\n", val, section, ini_namespace.c_str());
-		if (found)
-			*found = false;
-		return 0;
-	}
-
-	if (found)
-		*found = true;
-
-	return var->second.fval;
+	return &value_it->second;
 }
 
-float GetIniFloat(const wchar_t *section, const wchar_t *key, float def, bool *found)
+inline std::wstring NormalizeString(const std::wstring& value)
 {
-	wchar_t val[32];
-	float ret = def;
-
-	if (found)
-		*found = false;
-
-	if (GetIniString(section, key, 0, val, 32)) {
-		bool constant_found = false;
-
-		ret = GetIniConstant(section, val, &constant_found);
-
-		if (constant_found) {
-			if (found)
-				*found = true;
-			LogInfo("  %S=%f\n", key, ret);
-			return ret;
-		}
-
-		int len;
-		if (swscanf_s(val, L"%f%n", &ret, &len) != 1 || len != wcslen(val)) {
-			wstring ini_namespace = ini_sections[section].ini_namespace;
-			if (ini_namespace.empty()) {
-				ini_namespace = L"d3dx.ini";
-			}
-			IniWarningW(L"Floating point parse error: %ls=%ls\n - [%ls] @ [%ls]\n", key, val, section, ini_namespace.c_str());
-			ret = def;
-		} else {
-			if (found)
-				*found = true;
-			LogInfo("  %S=%f\n", key, ret);
-		}
-	}
-
-	return ret;
+	std::wstring normalized = value;
+	std::transform(normalized.begin(), normalized.end(), normalized.begin(), towlower);
+	return normalized;
 }
 
-int GetIniInt(const wchar_t *section, const wchar_t *key, int def, bool *found, bool warn)
+bool ParseBinaryLiterals(const wstring& input, size_t start, uint64_t& out, size_t& length)
 {
-	wchar_t val[32];
-	int ret = def;
+	uint64_t value = 0;
+	length = 0;
 
-	if (found)
-		*found = false;
+	for (; start < input.size(); ++start, ++length)
+	{
+		const wchar_t c = input[start];
 
-	// Not using GetPrivateProfileInt as it doesn't tell us if the key existed
-	if (GetIniString(section, key, 0, val, 32)) {
-		bool constant_found = false;
+		if (c != L'0' && c != L'1')
+			break;
 
-		ret = (int)GetIniConstant(section, val, &constant_found);
-
-		if (constant_found) {
-			if (found)
-				*found = true;
-			LogInfo("  %S=%d\n", key, ret);
-			return ret;
-		}
-
-		int len;
-		if (swscanf_s(val, L"%d%n", &ret, &len) != 1 || len != wcslen(val)) {
-			if (warn) {
-				wstring ini_namespace = ini_sections[section].ini_namespace;
-				if (ini_namespace.empty()) {
-					ini_namespace = L"d3dx.ini";
-				}
-				IniWarningW(L"Integer parse error: %ls=%ls\n - [%ls] @ [%ls]\n", key, val, section, ini_namespace.c_str());
-			}
-			ret = def;
-		} else {
-			if (found)
-				*found = true;
-			LogInfo("  %S=%d\n", key, ret);
-		}
-	}
-
-	return ret;
-}
-
-bool GetIniBool(const wchar_t *section, const wchar_t *key, bool def, bool *found, bool warn)
-{
-	wchar_t val[32];
-	bool ret = def;
-
-	if (found)
-		*found = false;
-
-	if (GetIniString(section, key, 0, val, 32)) {
-		if (!_wcsicmp(val, L"1") || !_wcsicmp(val, L"true") || !_wcsicmp(val, L"yes") || !_wcsicmp(val, L"on")) {
-			LogInfo("  %S=1\n", key);
-			if (found)
-				*found = true;
-			return true;
-		}
-		if (!_wcsicmp(val, L"0") || !_wcsicmp(val, L"false") || !_wcsicmp(val, L"no") || !_wcsicmp(val, L"off")) {
-			LogInfo("  %S=0\n", key);
-			if (found)
-				*found = true;
+		// uint64_t can hold at most 64 binary digits.
+		if (length >= 64)
 			return false;
-		}
 
-		if (warn) {
-			wstring ini_namespace = ini_sections[section].ini_namespace;
-			if (ini_namespace.empty()) {
-				ini_namespace = L"d3dx.ini";
-			}
-			IniWarningW(L"Boolean parse error: %ls=%ls\n - [%ls] @ [%ls]\n", key, val, section, ini_namespace.c_str());
-			ret = def;
-		}
+		value <<= 1;
+
+		if (c == L'1')
+			value |= 1;
 	}
 
-	return ret;
+	if (length == 0)
+		return false;
+
+	out = value;
+	return true;
+}
+
+template<typename T, typename Converter>
+bool ParseIniExpression(
+	const wstring* ini_namespace_override,
+	const wchar_t* section,
+	const wchar_t* key,
+	const wstring& value,
+	T& out,
+	bool warn,
+	Converter&& convert,
+	bool normalize = true)
+{
+	const wstring& ini_namespace = GetIniNamespace(section, ini_namespace_override);
+
+	// Expression parsing is case-insensitive.
+	const wstring& expression_text = normalize ? NormalizeString(value) : value;
+
+	CommandListExpression expression;
+
+	if (!expression.parse(&expression_text, &ini_namespace, nullptr))
+	{
+		if (warn)
+		{
+			IniWarningW(
+				L"Unable to parse %ls expression for \"%ls\": \"%ls\"\n"
+				L" - [%ls] @ [%ls]\n",
+				IniValueTypeName<T>::value, key, value.c_str(),
+				section, ini_namespace.c_str());
+		}
+		return false;
+	}
+
+	float expression_value;
+
+	if (!expression.static_evaluate(&expression_value, nullptr, true))
+	{
+		if (warn)
+		{
+			IniWarningW(
+				L"%ls expression for \"%ls\" cannot be statically evaluated: \"%ls\"\n"
+				L" - [%ls] @ [%ls]\n",
+				IniValueTypeName<T>::value, key, value.c_str(),
+				section, ini_namespace.c_str());
+		}
+		return false;
+	}
+
+	if (!convert(expression_value, out))
+	{
+		if (warn)
+		{
+			IniWarningW(
+				L"Expression result \"%f\" for \"%ls\" %ls conversion is invalid: \"%ls\"\n"
+				L" - [%ls] @ [%ls]\n",
+				expression_value, key, IniValueTypeName<T>::value, value.c_str(),
+				section, ini_namespace.c_str());
+		}
+		return false;
+	}
+
+	return true;
+}
+
+inline void SetFound(bool* found, bool value) noexcept
+{
+	if (found)
+		*found = value;
+}
+
+template<typename T, typename Parser, typename Logger>
+T GetIniValue(
+	const wchar_t* section,
+	const wchar_t* key,
+	T def,
+	bool* found,
+	bool warn,
+	Parser&& parser,
+	Logger&& logger)
+{
+	SetFound(found, false);
+
+	const wstring* val = GetIniWstring(section, key);
+	if (!val)
+		return def;
+
+	if (val->empty())
+	{
+		if (warn)
+		{
+			IniWarningW(
+				L"Unable to parse %ls value for \"%ls\" from empty string\n"
+				L" - [%ls] @ [%ls]\n",
+				IniValueTypeName<T>::value, key,
+				section, GetIniSectionNamespace(section).c_str());
+		}
+		return def;
+	}
+
+	T result{};
+	if (!parser(section, key, *val, result, warn, nullptr))
+		return def;
+
+	SetFound(found, true);
+
+	logger(key, result);
+
+	return result;
+}
+
+inline bool ConvertExpressionToFloat(float expr, float& out) noexcept
+{
+	// Preserve the evaluated IEEE-754 value, including NaN and ±infinity.
+	out = expr;
+	return true;
+}
+
+bool ParseFloatValue(const wchar_t* section, const wchar_t* key, const wstring& val, float& out, bool warn = true, const wstring* ini_namespace_override = nullptr)
+{
+	wchar_t* end = nullptr;
+	errno = 0;
+	out = std::wcstof(val.c_str(), &end); // TODO: C++17: use std::from_chars.
+	
+	if (*end == L'\0')
+	{
+		if (errno == ERANGE)
+		{
+			// Treat floating-point overflow as ±infinity.
+			out = std::signbit(out) ? -std::numeric_limits<float>::infinity() : std::numeric_limits<float>::infinity();
+		}
+		return true;
+	}
+
+	return ParseIniExpression(ini_namespace_override, section, key, val, out, warn, ConvertExpressionToFloat);
+}
+
+inline void LogIniFloat(const wchar_t* key, float value)
+{
+	LogInfoW(L"  %ls=%f\n", key, value);
+}
+
+float GetIniFloat(const wchar_t* section, const wchar_t* key, float def, bool* found)
+{
+	return GetIniValue(section, key, def, found, true, ParseFloatValue, LogIniFloat);
+}
+
+inline bool ConvertExpressionToInt(float expr, int& out) noexcept
+{
+	// Saturate infinities and out-of-range values. Map NaN to zero.
+	if (std::isnan(expr))
+		out = 0;
+	else if (expr <= static_cast<float>(INT_MIN))
+		out = INT_MIN;
+	else if (expr >= static_cast<float>(INT_MAX))
+		out = INT_MAX;
+	else
+		out = static_cast<int>(expr);
+
+	return true;
+}
+
+bool ParseIntValue(const wchar_t* section, const wchar_t* key, const wstring& val, int& out, bool warn = false, const wstring* ini_namespace_override = nullptr)
+{
+	wchar_t* end = nullptr;
+	errno = 0;
+	long long n = std::wcstoll(val.c_str(), &end, 10); // TODO: C++17: use std::from_chars
+	
+	if (*end == L'\0') {
+		if (errno == ERANGE)
+		{
+			// Saturate integer literal overflow.
+			out = (n < 0) ? INT_MIN : INT_MAX;
+		}
+		else
+		{
+			if (n < INT_MIN)
+				out = INT_MIN;
+			else if (n > INT_MAX)
+				out = INT_MAX;
+			else
+				out = static_cast<int>(n);
+		}
+		return true;
+	}
+
+	return ParseIniExpression(ini_namespace_override, section, key, val, out, warn, ConvertExpressionToInt);
+}
+
+inline void LogIniInt(const wchar_t* key, int value)
+{
+	LogInfoW(L"  %ls=%d\n", key, value);
+}
+
+int GetIniInt(const wchar_t* section, const wchar_t* key, int def, bool* found, bool warn)
+{
+	return GetIniValue<int>(section, key, def, found, warn, ParseIntValue, LogIniInt);
+}
+
+inline bool ConvertExpressionToBool(float expr, bool& out) noexcept
+{
+	// NaN is false; all other non-zero values (including ±infinity) are true.
+	out = !std::isnan(expr) && expr != 0.0f;
+	return true;
+}
+
+bool ParseBoolValue(const wchar_t* section, const wchar_t* key, const wstring& val, bool& out, bool warn = false, const wstring* ini_namespace_override = nullptr)
+{
+	wstring normalized = NormalizeString(val);
+
+	if (normalized == L"1" || normalized == L"true" || normalized == L"yes" || normalized == L"on")
+	{
+		out = true;
+		return true;
+	}
+
+	if (normalized == L"0" || normalized == L"false" || normalized == L"no" || normalized == L"off")
+	{
+		out = false;
+		return true;
+	}
+
+	return ParseIniExpression(ini_namespace_override, section, key, normalized, out, warn, ConvertExpressionToBool, false);
+}
+
+inline void LogIniBool(const wchar_t* key, bool value)
+{
+	LogInfoW(L"  %ls=%d\n", key, value ? 1 : 0);
+}
+
+bool GetIniBool(const wchar_t* section, const wchar_t* key, bool def, bool* found, bool warn)
+{
+	return GetIniValue<bool>(section, key, def, found, warn, ParseBoolValue, LogIniBool);
 }
 
 static UINT64 GetIniHash(const wchar_t *section, const wchar_t *key, UINT64 def, bool *found)
@@ -1317,14 +1483,15 @@ static int GetIniBoolIntOrEnum(const wchar_t *section, const wchar_t *key, int d
 	int ret;
 	bool tmp_found;
 
-	ret = GetIniBoolOrInt(section, key, def, &tmp_found);
+	ret = GetIniEnum(section, key, def, &tmp_found, prefix, names, names_len, first);
+
 	if (tmp_found && ret >= 0 && ret < names_len) {
 		if (found)
 			*found = tmp_found;
 		return ret;
 	}
 
-	return GetIniEnum(section, key, def, found, prefix, names, names_len, first);
+	return GetIniBoolOrInt(section, key, def, found);
 }
 
 static void GetUserConfigPath(const wchar_t *migoto_path)
@@ -1344,7 +1511,7 @@ static void ParseIncludedIniFiles()
 {
 	IniSections include_sections;
 	IniSections::iterator lower, upper, i;
-	const wchar_t *section_id;
+	const wstring *section_id;
 	IniSectionVector *section = NULL;
 	IniSectionVector::iterator entry;
 	wstring *key, *val;
@@ -1352,7 +1519,8 @@ static void ParseIncludedIniFiles()
 	wstring namespace_path, rel_path, ini_path;
 	wchar_t migoto_path[MAX_PATH];
 	vector<pcre2_code*> exclude;
-	DWORD attrib;
+
+	recursive_includes.clear();
 
 	GetModuleFileName(migoto_handle, migoto_path, MAX_PATH);
 	wcsrchr(migoto_path, L'\\')[1] = 0;
@@ -1380,15 +1548,17 @@ static void ParseIncludedIniFiles()
 		ini_sections.erase(lower, upper);
 
 		for (i = include_sections.begin(); i != include_sections.end(); i++) {
-			section_id = i->first.c_str();
-			LogInfo("[%S]\n", section_id);
+			section_id = &i->first;
+			LogInfo("[%S]\n", section_id->c_str());
 
-			_get_namespaced_section_path(&include_sections, i->first.c_str(), &namespace_path);
+			_get_namespaced_section_path(&include_sections, section_id->c_str(), &namespace_path);
 
-			_GetIniSection(&include_sections, &section, section_id);
+			_GetIniSection(&include_sections, &section, section_id->c_str());
+
 			for (entry = section->begin(); entry < section->end(); entry++) {
 				key = &entry->first;
 				val = &entry->second;
+
 				LogInfo("  %S=%S\n", key->c_str(), val->c_str());
 
 				rel_path = namespace_path + *val;
@@ -1396,34 +1566,68 @@ static void ParseIncludedIniFiles()
 				// This is not a strong protection against including the same file multiple times,
 				// but it is intended to ensure that this do while loop will eventually terminate.
 				if (seen.count(rel_path)) {
-					IniWarningW(L"File included multiple times: %ls\n - [%ls]\n", rel_path.c_str(), section_id);
+					IniWarningW(L"File included multiple times: %ls\n - [%ls]\n", rel_path.c_str(), section_id->c_str());
 					continue;
 				}
+
 				seen.insert(rel_path);
 
-				if (!wcscmp(key->c_str(), L"include")) {
-					ini_path = wstring(migoto_path) + rel_path;
-					ParseNamespacedIniFile(ini_path.c_str(), &rel_path);
-				} else if (!wcscmp(key->c_str(), L"include_recursive")) {
-					ParseIniFilesRecursive(migoto_path, rel_path, exclude);
-				} else if (!wcscmp(key->c_str(), L"exclude_recursive")) {
-					// Handled above
-				} else if (!wcscmp(key->c_str(), L"user_config")) {
-					// Handled below
-				} else {
-					IniWarningW(L"Unrecognised entry: %ls=%ls\n - [%ls] @ [%ls]\n", key->c_str(), val->c_str(), section_id, namespace_path.c_str());
+				switch (key->size())
+				{
+				case 7: // include
+					if (!wcscmp(key->c_str(), L"include")) {
+						ini_path = wstring(migoto_path) + rel_path;
+						ParseNamespacedIniFile(ini_path.c_str(), &rel_path);
+						continue;
+					}
+					break;
+
+				case 11: // user_config
+					if (!wcscmp(key->c_str(), L"user_config")) {
+						// Handled below
+						continue;
+					}
+					break;
+
+				case 17: // include_recursive / exclude_recursive
+					if (key->c_str()[0] == L'i') {
+						if (!wcscmp(key->c_str(), L"include_recursive")) {
+							ParseIniFilesRecursive(migoto_path, rel_path, exclude);
+							continue;
+						}
+					}
+					else if (key->c_str()[0] == L'e') {
+						if (!wcscmp(key->c_str(), L"exclude_recursive")) {
+							// Handled above
+							continue;
+						}
+					}
+					break;
 				}
+
+				IniWarningW(L"Unrecognised entry: %ls=%ls\n - [%ls] @ [%ls]\n",
+					key->c_str(), val->c_str(), section_id->c_str(), namespace_path.c_str());
 			}
 		}
 	} while (!include_sections.empty());
 
 	free_globbing_vector(exclude);
+}
 
-	// User config is loaded very last to allow it to override all other
-	// ini files.
-	attrib = GetFileAttributes(G->user_config.c_str());
-	if (attrib != INVALID_FILE_ATTRIBUTES)
-		ParseNamespacedIniFile(G->user_config.c_str(), &G->user_config);
+static void ParsePersistentSettings()
+{
+	DWORD attrib = GetFileAttributes(G->user_config.c_str());
+	if (attrib == INVALID_FILE_ATTRIBUTES)
+		return;
+	ParseNamespacedIniFile(G->user_config.c_str(), &G->user_config);
+}
+
+bool starts_with_any(const std::wstring& str, const std::unordered_set<std::wstring>& prefixes)
+{
+	return std::any_of(prefixes.begin(), prefixes.end(),
+		[&](const std::wstring& prefix) {
+			return str.compare(0, prefix.size(), prefix) == 0;
+		});
 }
 
 static void RegisterPresetKeyBindings()
@@ -1455,12 +1659,16 @@ static void RegisterPresetKeyBindings()
 		delay = GetIniInt(id, L"delay", 0, NULL);
 		release_delay = GetIniInt(id, L"release_delay", 0, NULL);
 
+		// Only keys declared by INIs from "recursive_includes" paths should be disabled by "input_disable_mode = mods".
+		bool is_mod = starts_with_any(i->second.ini_path.empty() ? i->second.ini_namespace : i->second.ini_path, recursive_includes);
+		InputDisableScope input_disable_scope = is_mod ? InputDisableScope::MODS : InputDisableScope::ALL;
+
 		if (type == KeyOverrideType::CYCLE) {
 			shared_ptr<KeyOverrideCycle> cycle_preset = make_shared<KeyOverrideCycle>();
 			shared_ptr<KeyOverrideCycleBack> cycle_back = make_shared<KeyOverrideCycleBack>(cycle_preset);
 			preset = cycle_preset;
 			for (wstring key : back)
-				RegisterKeyBinding(L"Back", key.c_str(), cycle_back, 0, delay, release_delay);
+				RegisterKeyBinding(L"Back", key.c_str(), cycle_back, 0, delay, release_delay, input_disable_scope);
 		} else {
 			preset = make_shared<KeyOverride>(type);
 		}
@@ -1468,7 +1676,7 @@ static void RegisterPresetKeyBindings()
 		preset->ParseIniSection(id);
 
 		for (wstring key : keys)
-			RegisterKeyBinding(L"Key", key.c_str(), preset, 0, delay, release_delay);
+			RegisterKeyBinding(L"Key", key.c_str(), preset, 0, delay, release_delay, input_disable_scope);
 	}
 }
 
@@ -1636,11 +1844,11 @@ static void ConstructInitialDataNorm(CustomResource *custom_resource, std::istri
 		} else if (snorm) {
 			if (val < -1.0 || val > 1.0)
 				IniWarning("Value out of [-1, +1] range: %f\n", val);
-			val = max(min(val, 1.0f), -1.0f);
+			val = std::max(std::min(val, 1.0f), -1.0f);
 		} else {
 			if (val < 0.0 || val > 1.0)
 				IniWarning("Value out of [0, +1] range: %f\n", val);
-			val = max(min(val, 1.0f), 0.0f);
+			val = std::max(std::min(val, 1.0f), 0.0f);
 		}
 
 		if (bytes == 2) {
@@ -1885,6 +2093,7 @@ static CustomResource* ParseResourceSection(const wchar_t* section_name, const w
 		}
 	}
 
+	custom_resource->override_color_space = GetIniEnumClass(section_name, L"color_space", CustomColorSpace::DEFAULT, NULL, CustomColorSpaceNames);
 	custom_resource->override_width = GetIniInt(section_name, L"width", -1, NULL);
 	custom_resource->override_height = GetIniInt(section_name, L"height", -1, NULL);
 	custom_resource->override_depth = GetIniInt(section_name, L"depth", -1, NULL);
@@ -1930,11 +2139,13 @@ static CustomResourcePool* ParseResourcePoolSection(const wchar_t* section_name)
 	pool->index_type = GetIniEnumClass(section_name, L"pool_index_type", PoolIndexType::RING, NULL, PoolIndexTypeNames);
 	pool->lazy_initialization = GetIniBool(section_name, L"pool_lazy_initialization", true, NULL);
 	pool->element_type_switch_reset = GetIniBool(section_name, L"pool_element_type_switch_reset", true, NULL);
+	pool->allocate_slot_on_missing = GetIniBool(section_name, L"pool_allocate_slot_on_missing", false, NULL);
 	
-	int keep_alive_frames = GetIniInt(section_name, L"pool_keep_alive_frames", -1, NULL);
-	if (keep_alive_frames >= 0)
-		pool->keep_alive_frames = (unsigned)keep_alive_frames;
-	pool->reset_expired_elements = GetIniBool(section_name, L"pool_reset_expired_elements", true, NULL);
+	int expiration_timeout_frames = GetIniInt(section_name, L"pool_expiration_timeout_frames", -1, NULL);
+	if (expiration_timeout_frames >= 0)
+		pool->expiration_timeout_frames = (unsigned)expiration_timeout_frames;
+	pool->reset_expired_elements = GetIniBool(section_name, L"pool_expiration_reset_elements", true, NULL);
+	pool->read_refreshes_expiration = GetIniBool(section_name, L"pool_expiration_refresh_on_read", false, NULL);
 	
 	int spatial_radius = GetIniInt(section_name, L"pool_spatial_radius", 1, NULL);
 	if (spatial_radius < 1) {
@@ -1968,6 +2179,8 @@ static CustomResourcePool* ParseResourcePoolSection(const wchar_t* section_name)
 
 static void ParseResourceSections()
 {
+	// Edges point at entries of the maps cleared below:
+	ClearDeferredBindFlags();
 	customResourcePools.clear();
 	customResources.clear();
 
@@ -1994,6 +2207,58 @@ static void ParseResourceSections()
 	}
 }
 
+static ResourceFilter* ParseFilterSection(const wchar_t* section_name)
+{
+	wchar_t setting[MAX_PATH];
+
+	wstring filter_id(section_name);
+
+	// Convert section name to lower case so our keys will be consistent in the unordered_map:
+	std::transform(filter_id.begin(), filter_id.end(), filter_id.begin(), ::towlower);
+
+	ResourceFilter* filter = &resourceFilters[filter_id];
+	filter->name = filter_id;
+
+	if (GetIniString(section_name, L"match_format", 0, setting, MAX_PATH)) {
+		filter->match_format = ParseFormatString(setting, true);
+		if (filter->match_format == (DXGI_FORMAT)-1) {
+			IniWarningW(L"Unknown match_format \"%ls\"\n - [%ls]\n", setting, section_name);
+		}
+		else {
+			LogInfo("  match_format=%s\n", TexFormatStr(filter->match_format));
+			filter->is_empty = false;
+		}
+	}
+
+	bool found = false;
+	filter->match_dhash = GetIniHash(section_name, L"match_dhash", 0, &found);
+	if (found)
+		filter->is_empty = false;
+
+	filter->match_confidence = GetIniFloat(section_name, L"match_confidence", 0.75f, &found);
+	filter->match_confidence = std::min(std::max(0.0f, filter->match_confidence), 1.0f);
+	if (found)
+		filter->is_empty = false;
+
+	return filter;
+}
+
+static void ParseFilterSections()
+{
+	resourceFilters.clear();
+
+	IniSections::iterator lower = ini_sections.lower_bound(wstring(L"Filter"));
+	IniSections::iterator upper = prefix_upper_bound(ini_sections, wstring(L"Filter"));
+
+	for (IniSections::iterator i = lower; i != upper; i++) {
+		wstring section_name = i->first;
+
+		LogInfoW(L"[%s]\n", section_name.c_str());
+
+		ParseFilterSection(section_name.c_str());
+	}
+}
+
 static bool ParseCommandListLine(const wchar_t *ini_section,
 		const wchar_t *lhs, wstring *rhs, wstring *raw_line,
 		CommandList *command_list,
@@ -2002,20 +2267,23 @@ static bool ParseCommandListLine(const wchar_t *ini_section,
 		CommandList *post_command_list,
 		const wstring *ini_namespace)
 {
+	if (ParseCommandListVariableAssignment(ini_section, lhs, rhs, raw_line, command_list, pre_command_list, post_command_list, ini_namespace))
+		return true;
+
+	if (raw_line && !explicit_command_list &&
+		ParseCommandListFlowControl(ini_section, raw_line, pre_command_list, post_command_list, ini_namespace))
+		return true;
+
 	if (ParseCommandListGeneralCommands(ini_section, lhs, rhs, explicit_command_list, pre_command_list, post_command_list, ini_namespace))
 		return true;
 
 	if (ParseCommandListIniParamOverride(ini_section, lhs, rhs, command_list, ini_namespace))
 		return true;
 
-	if (ParseCommandListVariableAssignment(ini_section, lhs, rhs, raw_line, command_list, pre_command_list, post_command_list, ini_namespace))
-		return true;
-
 	if (ParseCommandListResourceCopyTargetDirective(ini_section, lhs, rhs, command_list, ini_namespace))
 		return true;
 
-	if (raw_line && !explicit_command_list &&
-			ParseCommandListFlowControl(ini_section, raw_line, pre_command_list, post_command_list, ini_namespace))
+	if (ParseCommandListResourceFilterTargetDirective(ini_section, lhs, rhs, command_list, ini_namespace))
 		return true;
 
 	return false;
@@ -2123,32 +2391,9 @@ static void ParseCommandList(const wchar_t *id,
 			continue;
 		}
 
-		if (entry->ini_namespace == G->user_config && !G->user_config.empty()) {
-			// Invalid command, but it is in the user config, which may happen
-			// if the user recently uninstalled/upgraded/etc a mod. We will flag
-			// the user config to be updated at the next save, but won't do this
-			// immediately just in case. Inform the user of what is happening.
-			if (!G->user_config_dirty) {
-				LogOverlay(LOG_WARNING,
-					"NOTICE: Unknown user settings will be removed from d3dx_user.ini\n"
-					" This is normal if you recently removed/changed any mods\n"
-					" Press %S to update the config now, or %S to reset all settings to default\n"
-					" The first unrecognised entry was: \"%S\"\n",
-					user_friendly_ini_key_binding(L"Hunting", L"reload_config").c_str(),
-					user_friendly_ini_key_binding(L"Hunting", L"wipe_user_config").c_str(),
-					raw_line->c_str());
-				// Once the [Constants] command list has finished running the
-				// low bit will be cleared to ensure that loading the user config
-				// itself cannot mark the user config as dirty. Set the second
-				// bit to indicate that it should be updated regardless:
-				G->user_config_dirty |= 2;
-			}
-			// There might be a lot of entries if a large mod was just
-			// uninstalled, so we only show the first bad setting on the
-			// overlay and log all other invalid settings to the log file:
-			LogInfoW(L"WARNING: Unrecognised entry in %ls: %ls\n", G->user_config.c_str(), raw_line->c_str());
+		// Unknown d3dx_user.ini entries warning is handled by ShowUnknownSettingsNotification.
+		if (entry->ini_namespace == G->user_config && !G->user_config.empty())
 			continue;
-		}
 
 		IniWarningW(L"Unrecognised entry: %ls\n - [%ls] @ [%ls]\n", raw_line->c_str(), id, entry->ini_namespace.c_str());
 	}
@@ -2188,11 +2433,10 @@ CommandListVariable* RegisterGlobalVariable(wstring& name, float* fval, Variable
 static void ParseConstantsSection()
 {
 	VariableFlags flags;
-	IniSectionVector *section = NULL;
-	IniSectionVector::iterator entry, next;
-	wstring *key, *val, name;
-	const wchar_t *name_pos;
-	const wstring *ini_namespace;
+	IniSectionVector* section = NULL;
+	wstring* key, * val, name;
+	const wchar_t* name_pos;
+	const wstring* ini_namespace;
 
 	// The naming on this one is historical - [Constants] used to define
 	// iniParams that couldn't change, then later we allowed them to be
@@ -2215,50 +2459,71 @@ static void ParseConstantsSection()
 	command_list_globals.clear();
 	persistent_variables.clear();
 	GetIniSection(&section, L"Constants");
-	for (next = section->begin(), entry = next; entry < section->end(); entry = next) {
-		next++;
-		key = &entry->first;
-		val = &entry->second;
-		ini_namespace = &entry->ini_namespace;
 
-		// The variable name will either be in the key if this line
+	// Process Globals while Compacting the Vector in-place.
+	//
+	// Previously each Global was Removed with vector::erase(), which
+	// Shifted every Following IniLine and therefore repeatedly Assigned
+	// it's Four WStrings. Instead, move each Non-Global Entry down once and
+	// Re:Size the Vector after the Pass.
+	size_t write_index = 0;
+
+	for (size_t read_index = 0; read_index < section->size(); ++read_index)
+	{
+		IniLine& entry = (*section)[read_index];
+
+		key = &entry.first;
+		val = &entry.second;
+		ini_namespace = &entry.ini_namespace;
+
+		// The Variable Name will either be in the Key if this Line
 		// also includes an assignment, or in raw_line if it does not:
 		if (!key->empty())
 			name = *key;
 		else
-			name = entry->raw_line;
+			name = entry.raw_line;
 
-		// Convert variable name to lower case since ini files are
-		// supposed to be case insensitive:
-		std::transform(name.begin(), name.end(), name.begin(), ::towlower);
+		// Convert Variable Name to Lower Case since Ini Files are
+		// supposed to be Case Insensitive:
+		for (wchar_t& c : name)
+			c = ascii_tolower(c);
 
-		// Globals do not support pre/post since they are declarations
-		// with static initialisers where pre/post doesn't make sense
-		// (and [Constants] doesn't support them as yet either)
+		// Globals do not Support Pre/Post since they are Declarations
+		// with Static Initialisers where Pre/Post doesn't make sense
+		// (and [Constants] doesn't Support them as yet either)
 
-		flags = parse_enum_option_string_prefix<const wchar_t *, VariableFlags>
+		flags = parse_enum_option_string_prefix<const wchar_t*, VariableFlags>
 			(VariableFlagNames, name.c_str(), &name_pos);
+
 		if (!(flags & VariableFlags::GLOBAL))
+		{
+			// Keep Non-Global Entries in their Original Order.
+			// Move instead of Copy so the WStrings are Transferred
+			// without Allocating/Copying their Contents.
+			if (write_index != read_index)
+				(*section)[write_index] = std::move(entry);
+
+			++write_index;
 			continue;
+		}
+
 		name = name_pos;
 
 		if (!valid_variable_name(name)) {
-			IniWarningW(L"Illegal global variable name: \"%ls\"\n - [Constants] @ [%ls]\n", name.c_str(), ini_namespace->c_str());
+			IniWarningW(L"Illegal Global Variable Name: \"%ls\"\n - [Constants] @ [%ls]\n", name.c_str(), ini_namespace->c_str());
 			continue;
 		}
 
 		if (!ini_namespace->empty())
 			name = get_namespaced_var_name_lower(name, ini_namespace);
 
-		// Initialisation is optional and deferred until the command list is run.
-		// If the initialiser is present and simple.
+		// Initialisation is Optional and Deferred until the Command List is Run.
+		// If the Initialiser is Present and Simple.
 		float fval = 0.0f;
-		int len;
-		if (!val->empty()) {
-			if (swscanf_s(val->c_str(), L"%f%n", &fval, &len) != 1 || len != val->length()) {
-				IniWarningW(L"Floating point parse error: %ls=%ls\n - [Constants] @ [%ls]\n", key->c_str(), val->c_str(), ini_namespace->c_str());
+		if (!val->empty())
+		{
+			if (!ParseFloatValue(L"Constants", key->c_str(), *val, fval, true, ini_namespace))
 				continue;
-			}
 		}
 
 		if (!RegisterGlobalVariable(name, &fval, flags)) {
@@ -2266,10 +2531,12 @@ static void ParseConstantsSection()
 			continue;
 		}
 
-		// Remove this line from the ini section data structures so the
-		// command list won't consider it in the 2nd pass:
-		next = section->erase(entry);
+		// Global Entries are Intentionally not Copied into the Compacted
+		// Vector, so they will not be Processed during the Second Pass.
 	}
+
+	// Remove the Trailing Entries left behind by the Compacting Pass.
+	section->erase(section->begin() + write_index, section->end());
 }
 
 static wchar_t *true_false_overrule[] = {
@@ -3306,6 +3573,7 @@ static void ParseTextureOverrideSections()
 
 	G->mTextureOverrideMap.clear();
 	G->mFuzzyTextureOverrides.clear();
+	InvalidateTextureOverrideCandidates();
 
 	lower = ini_sections.lower_bound(wstring(L"TextureOverride"));
 	upper = prefix_upper_bound(ini_sections, wstring(L"TextureOverride"));
@@ -4157,6 +4425,12 @@ void FlagConfigReload(HackerDevice *device, void *private_data)
 	G->gWipeUserConfig = !!private_data;
 }
 
+void ToggleInput(HackerDevice *device, void *private_data)
+{
+	G->disable_input = !G->disable_input;
+	LogOverlayW(LOG_INFO, L"> %ls %ls key bindings\n", G->disable_input ? L"Disabled" : L"Enabled", lookup_enum_name(InputDisableScopeNames, G->input_disable_scope));
+}
+
 static void ToggleFullScreen(HackerDevice *device, void *private_data)
 {
 	// SCREEN_FULLSCREEN has several options now, so to preserve the
@@ -4235,8 +4509,6 @@ void LoadConfigFile()
 	wchar_t iniFile[MAX_PATH], logFilename[MAX_PATH];
 	wchar_t setting[MAX_PATH];
 
-	G->gInitialized = true;
-
 	setlocale(LC_CTYPE, "en_US.UTF-8");
 
 	if (!GetModuleFileName(migoto_handle, iniFile, MAX_PATH))
@@ -4251,30 +4523,76 @@ void LoadConfigFile()
 	// so that there is no question what settings we are using.
 
 	// [Logging]
-	// Not using the helper function for this one since logging isn't enabled yet
-	if (GetPrivateProfileInt(L"Logging", L"calls", 1, iniFile))
+
+	gLogVerbosity = LogVerbosity::INVALID;
+
+	// GetPrivateProfileString is used because we need to initialize LogFile before using GetIni* helpers.
+	static wchar_t log_level[MAX_PATH] = { 0 };
+	GetPrivateProfileString(L"Logging", L"log_level", L"", log_level, MAX_PATH, iniFile);
+	bool log_level_specified = log_level[0] != L'\0';
+
+	bool init_log_file = false;
+	if (log_level_specified)
+	{
+		// New: `log_level` takes precedence over legacy options.
+		gLogVerbosity = lookup_enum_val(LogVerbosityNames, static_cast<const wchar_t*>(log_level), LogVerbosity::INVALID);
+		if (gLogVerbosity != LogVerbosity::INVALID)
+		{
+			init_log_file = gLogVerbosity != LogVerbosity::DISABLED;
+		}
+	}
+
+	if (gLogVerbosity == LogVerbosity::INVALID)
+	{
+		// Handle legacy `calls` option.
+		bool log_calls = GetPrivateProfileInt(L"Logging", L"calls", 0, iniFile);
+		if (log_calls)
+		{
+			init_log_file = true;  // `calls` option historically toggles logging.
+			gLogVerbosity = LogVerbosity::INFO;
+		}
+
+		// Handle legacy `debug` option.
+		bool log_debug = GetPrivateProfileInt(L"Logging", L"debug", 0, iniFile);
+		if (log_debug && log_calls)  // `debug` option historically relies on `calls = 1` set.
+		{
+			gLogVerbosity = LogVerbosity::DEBUG;
+		}
+	}
+
+	if (init_log_file)
 	{
 		if (!LogFile)
 			LogFile = _wfsopen(logFilename, L"w", _SH_DENYNO);
-		LogInfo("\nD3D11 DLL starting init - v %s - %s\n", VER_FILE_VERSION_STR, LogTime().c_str());
+
+		if (!LogFile)
+			gLogVerbosity = LogVerbosity::DISABLED;
+	}
+
+	if (gLogVerbosity == LogVerbosity::INVALID)
+		gLogVerbosity = LogVerbosity::DISABLED;
+
+	if (gLogVerbosity != LogVerbosity::DISABLED)
+	{
+		LogWarning("\nD3D11 DLL starting init - v %s - %s\n", VER_FILE_VERSION_STR, LogTime().c_str());
 
 		wchar_t our_path[MAX_PATH], exe_path[MAX_PATH];
 		GetModuleFileName(migoto_handle, our_path, MAX_PATH);
 		GetModuleFileName(NULL, exe_path, MAX_PATH);
-		LogInfo("Game path: %S\n"
-			"3DMigoto path: %S\n\n",
-			exe_path, our_path);
+
+		LogWarning("Game path: %S\n", exe_path);
+		LogWarning("3DMigoto path: %S\n\n", our_path);
 
 		LogInfoW(L"----------- " INI_FILENAME L" settings -----------\n");
+
+		LogInfo("[Logging]\n");
+		LogInfoW(L"  log_level=%ls\n", lookup_enum_name(LogVerbosityNames, gLogVerbosity));
 	}
-	LogInfo("[Logging]\n");
-	LogInfo("  calls=1\n");
+
+	gLogDebug = gLogVerbosity == LogVerbosity::DEBUG;
 
 	ParseIniFile(iniFile);
 	InsertBuiltInIniSections();
-
-	G->gLogInput = GetIniBool(L"Logging", L"input", false, NULL);
-	gLogDebug = GetIniBool(L"Logging", L"debug", false, NULL);
 
 	// Unbuffered logging to remove need for fflush calls, and r/w access to make it easy
 	// to open active files.
@@ -4315,10 +4633,12 @@ void LoadConfigFile()
 
 	G->gShowWarnings = GetIniBool(L"Logging", L"show_warnings", true, NULL);
 
+	// [Include]
+	LogInfo("[Include]\n");
+
 	// Allows to delay DLL initialization by given ms count
 	G->gDllInitializationDelay = GetIniInt(L"System", L"dll_initialization_delay", 0, NULL);
 
-	// [Include]
 	// If enabled, prevents loading of includes during initialization
 	G->gSkipEarlyIncludesLoad = GetIniBool(L"System", L"skip_early_includes_load", true, NULL);
 
@@ -4330,32 +4650,24 @@ void LoadConfigFile()
 
 	if (G->gConfigInitialized || !G->gSkipEarlyIncludesLoad) {
 		ParseIncludedIniFiles();
+		// User config is loaded very last to allow it to override all other ini files.
+		ParsePersistentSettings();
 	}
 
 	// [System]
 	LogInfo("[System]\n");
-	GetIniStringAndLog(L"System", L"proxy_d3d11", 0, G->CHAIN_DLL_PATH, MAX_PATH);	
-	G->load_library_redirect = GetIniInt(L"System", L"load_library_redirect", 2, NULL);
 
-	if (GetIniStringAndLog(L"System", L"hook", 0, setting, MAX_PATH))
-	{
-		G->enable_hooks = parse_enum_option_string<wchar_t *, EnableHooks>
-			(EnableHooksNames, setting, NULL);
-
-		if (G->enable_hooks & EnableHooks::DEPRECATED)
-			LogOverlay(LOG_NOTICE, "Deprecated hook options: Please remove \"except\" and \"skip\" options\n");
-	}
-	G->enable_check_interface = GetIniBool(L"System", L"allow_check_interface", false, NULL);
-	G->enable_create_device = GetIniInt(L"System", L"allow_create_device", 0, NULL);
-	G->enable_platform_update = GetIniBool(L"System", L"allow_platform_update", false, NULL);
 	// TODO: Enable this by default if wider testing goes well:
 	G->check_foreground_window = GetIniBool(L"System", L"check_foreground_window", false, NULL);
 
-	// Allows to change interval between persistent vars autosaving to d3dx_user.ini (any negative number to disables it)
+	// Allows to change interval between persistent vars autosaving to d3dx_user.ini (any negative number to disable it)
 	G->gSettingsAutoSaveInterval = GetIniInt(L"System", L"settings_auto_save_interval", 60, NULL);
 	if (G->gSettingsAutoSaveInterval < 0) {
 		G->gSettingsAutoSaveInterval = 2147483647;
 	}
+
+	// Controls whether saved values of persistent variables should be cleared when source mods are no longer detected (disabled or removed).
+	G->clear_unknown_settings = GetIniBool(L"System", L"clear_unknown_settings", true, NULL);
 
 	// Allows to configure fallback screen resolution to be used as return for `window_width` and `window_height`
 	G->gFallbackScreenWidth = GetIniInt(L"System", L"screen_width", 1920, NULL);
@@ -4367,13 +4679,21 @@ void LoadConfigFile()
 		G->gFallbackScreenHeight = 1080;
 	}
 
+	G->gForceDetectColorSpace = GetIniBool(L"System", L"force_detect_color_space", false, NULL);
+
+	// [Input]
+	LogInfo("[Input]\n");
+	RegisterIniKeyBinding(L"Input", L"toggle_input", ToggleInput, NULL, 0, NULL);
+	bool disable_input_initialized = G->input_disable_scope != InputDisableScope::INVALID;
+	G->input_disable_scope = GetIniEnumClass(L"Input", L"input_disable_mode", InputDisableScope::MODS, NULL, InputDisableScopeNames);
+	if (!disable_input_initialized)
+		G->disable_input = !GetIniBool(L"Input", L"input", true, NULL);
+
 	// [Device] (DXGI parameters)
 	LogInfo("[Device]\n");
 	G->SCREEN_WIDTH = GetIniInt(L"Device", L"width", -1, NULL);
 	G->SCREEN_HEIGHT = GetIniInt(L"Device", L"height", -1, NULL);
 	G->SCREEN_REFRESH = GetIniInt(L"Device", L"refresh_rate", -1, NULL);
-	G->SCREEN_UPSCALING = GetIniInt(L"Device", L"upscaling", 0, NULL);
-	G->UPSCALE_MODE = GetIniInt(L"Device", L"upscale_mode", 0, NULL);
 
 	if (GetIniStringAndLog(L"Device", L"filter_refresh_rate", 0, setting, MAX_PATH))
 	{
@@ -4391,13 +4711,15 @@ void LoadConfigFile()
 	G->mResolutionInfo.from = GetIniEnumClass(L"Device", L"get_resolution_from", GetResolutionFrom::INVALID, NULL, GetResolutionFromNames);
 
 	G->hide_cursor = GetIniBool(L"Device", L"hide_cursor", false, NULL);
-	G->cursor_upscaling_bypass = GetIniBool(L"Device", L"cursor_upscaling_bypass", true, NULL);
 
 	// [Rendering]
 	LogInfo("[Rendering]\n");
 
 	G->shader_hash_type = GetIniEnumClass(L"Rendering", L"shader_hash", ShaderHashType::FNV, NULL, ShaderHashNames);
 	G->texture_hash_version = GetIniInt(L"Rendering", L"texture_hash", 0, NULL);
+
+	G->dhash_mip_size = GetIniInt(L"Rendering", L"dhash_mip_size", 256, NULL);
+	G->dhash_allow_rehash = GetIniBool(L"Rendering", L"dhash_allow_rehash", false, NULL);
 
 	if (GetIniStringAndLog(L"Rendering", L"override_directory", 0, G->SHADER_PATH, MAX_PATH))
 	{
@@ -4431,7 +4753,24 @@ void LoadConfigFile()
 	G->CACHE_SHADERS = GetIniBool(L"Rendering", L"cache_shaders", false, NULL);
 	G->SCISSOR_DISABLE = GetIniBool(L"Rendering", L"rasterizer_disable_scissor", false, NULL);
 	G->track_texture_updates = GetIniBoolOrInt(L"Rendering", L"track_texture_updates", 0, NULL);
+
+	if (GetIniStringAndLog(L"Rendering", L"cache_resource_data", 0, setting, MAX_PATH)) {
+		if (wcscmp(setting, L"none") == 0)
+			G->cache_resource_data = DataCacheBindFlags::INVALID;
+		else
+			G->cache_resource_data = parse_enum_option_string<const wchar_t*, DataCacheBindFlags, wchar_t*>
+				(DataCacheBindFlagNames, setting, NULL);
+	}
+
 	G->track_region_hashes = GetIniBool(L"Rendering", L"track_region_hashes", false, NULL);
+	// Force enable IB and VB data caching, since efficient region hashing requires data to be in RAM.
+	if (G->track_region_hashes) {
+		G->cache_resource_data |= DataCacheBindFlags::INDEX_BUFFER;
+		G->cache_resource_data |= DataCacheBindFlags::VERTEX_BUFFER;
+		// CB caching is not really required, but lets keep it there until everyone gets updated EFMI and XXMI Launcher.
+		G->cache_resource_data |= DataCacheBindFlags::CONSTANT_BUFFER;  // TODO: Remove after a grace period.
+	}
+
 	G->track_implicit_index_buffers = GetIniBool(L"Rendering", L"track_implicit_index_buffers", false, NULL);
 	G->allow_buffer_resize = GetIniBool(L"Rendering", L"allow_buffer_resize", true, NULL);
 	G->assemble_signature_comments = GetIniBool(L"Rendering", L"assemble_signature_comments", false, NULL);
@@ -4576,6 +4915,7 @@ void LoadConfigFile()
 	ParseConstantsSection();
 
 	// Must be done before any command lists that may refer to them:
+	ParseFilterSections();
 	ParseResourceSections();
 
 	// Second pass for the Constants command list:
@@ -4625,9 +4965,13 @@ void LoadConfigFile()
 	G->post_clear_uav_float_command_list.clear();
 	ParseCommandList(L"ClearUnorderedAccessViewFloat", &G->clear_uav_float_command_list, &G->post_clear_uav_float_command_list, NULL);
 
+	// Every command list is parsed now, so bind flags can be resolved
+	// through chains of custom resource references:
+	PropagateDeferredBindFlags();
+
 	LogInfo("\n");
 
-	if (G->hide_cursor || G->SCREEN_UPSCALING)
+	if (G->hide_cursor)
 		InstallMouseHooks(G->hide_cursor);
 
 	setlocale(LC_CTYPE, G->gDefaultLocale.c_str());
@@ -4635,69 +4979,86 @@ void LoadConfigFile()
 	emit_ini_warning_tone();
 }
 
-// This variant is called by the profile manager helper with the path to the
-// game's executable passed in. It doesn't need to parse most of the config,
-// only the [Profile] section and some of the logging. It uses a separate log
-// file from the main DLL.
-void LoadProfileManagerConfig(const wchar_t *config_dir)
+static void ResetUnknownSettingsCache()
 {
-	wchar_t iniFile[MAX_PATH], logFilename[MAX_PATH];
-
-	G->gInitialized = true;
-
-	if (wcscpy_s(iniFile, MAX_PATH, config_dir))
-		DoubleBeepExit();
-	wcsrchr(iniFile, L'\\')[1] = 0;
-	wcscpy(logFilename, iniFile);
-	wcscat(iniFile, INI_FILENAME);
-	wcscat(logFilename, L"d3d11_profile_log.txt");
-
-	// [Logging]
-	// Not using the helper function for this one since logging isn't enabled yet
-	if (GetPrivateProfileInt(L"Logging", L"calls", 1, iniFile))
-	{
-		if (!LogFile)
-			LogFile = _wfsopen(logFilename, L"w", _SH_DENYNO);
-		LogInfo("\n3DMigoto profile helper starting init - v %s - %s\n\n", VER_FILE_VERSION_STR, LogTime().c_str());
-		LogInfoW(L"----------- " INI_FILENAME L" settings -----------\n");
-	}
-	LogInfo("[Logging]\n");
-	LogInfo("  calls=1\n");
-
-	ParseIniFile(iniFile);
-
-	gLogDebug = GetIniBool(L"Logging", L"debug", false, NULL);
-
-	// Unbuffered logging to remove need for fflush calls, and r/w access to make it easy
-	// to open active files.
-	if (LogFile && GetIniBool(L"Logging", L"unbuffered", false, NULL))
-	{
-		int unbuffered = setvbuf(LogFile, NULL, _IONBF, 0);
-		LogInfo("    unbuffered return: %d\n", unbuffered);
-	}
-
-	LogInfo("\n");
+	unknown_variables.clear();
+	G->last_unknown_settings_hash = G->current_unknown_settings_hash;
+	G->current_unknown_settings_hash = 0;
 }
 
-void SavePersistentSettings()
+void RegisterUnknownSetting(const wchar_t* name, const float value)
 {
-	FILE *f;
+	unknown_variables[name] = value;
+}
 
+uint32_t HashUnknownSettings()
+{
+	uint32_t hash = 0;
+
+	for (const auto& entry : unknown_variables)
+	{
+		hash = crc32c_hw(hash, entry.first.data(), entry.first.size() * sizeof(wchar_t));
+		hash = crc32c_hw(hash, &entry.second, sizeof(entry.second));
+	}
+
+	return hash;
+}
+
+// Report unknown persistent variables found during the most recent config load.
+static void ShowUnknownSettingsNotification()
+{
+	if (unknown_variables.empty())
+		return;
+
+	const auto it = unknown_variables.begin();
+
+	const wchar_t* cleanup_message = G->clear_unknown_settings
+		? L" Unknown settings clean-up will remove them from d3dx_user.ini on next config reload\n"
+		L" To disable unknown settings clean-up, set \"clear_unknown_settings = 0\" inside d3dx.ini and restart the game\n"
+		: L" Unknown settings clean-up is disabled, so they will stay in d3dx_user.ini\n"
+		L" To enable unknown settings clean-up, set \"clear_unknown_settings = 1\" inside d3dx.ini and restart the game\n";
+
+	LogOverlayW(LOG_WARNING,
+		L"NOTICE: Detected %d unknown user settings in d3dx_user.ini\n"
+		L" This is normal if you removed/changed any mods\n"
+		L"%ls"
+		L" Press %ls to reload the config now, or %ls to reset all settings to default\n"
+		L" The first unrecognised entry was: \"%ls = %f\"\n",
+		unknown_variables.size(),
+		cleanup_message,
+		user_friendly_ini_key_binding(L"Hunting", L"reload_config").c_str(),
+		user_friendly_ini_key_binding(L"Hunting", L"wipe_user_config").c_str(),
+		it->first.c_str(),
+		it->second);
+
+	for (auto& entry : unknown_variables)
+		LogWarningW(L"Unrecognised persistent variable: %ls = %f\n", entry.first.c_str(), entry.second);
+}
+
+// Save the currently known persistent variables to d3dx_user.ini.
+// Unknown variables are handled separately by HandleUnknownPersistentSettings():
+// they are discovered by LoadConfigFile() after this function runs and may be
+// appended back to the file separately.
+bool SavePersistentSettings(bool force)
+{
 	G->gSettingsSaveTime = G->gTime;
 
-	if (!G->user_config_dirty)
-		return;
-	G->user_config_dirty = 0;
+	if (!G->user_config_dirty && !force)
+		return false;
 
 	setlocale(LC_CTYPE, "en_US.UTF-8");
 
 	// TODO: Ability to update existing file rather than overwriting:
 	//wfopen_ensuring_access(&f, G->user_config.c_str(), L"r+");
 	//if (!f)
+
+	FILE* f;
 	wfopen_ensuring_access(&f, G->user_config.c_str(), L"w");
-	if (!f) {
-		LogInfo("Unable to save settings in %S\n", G->user_config.c_str());
-		return;
+	if (!f)
+	{
+		LogWarning("Unable to save settings in %S\n", G->user_config.c_str());
+		setlocale(LC_CTYPE, G->gDefaultLocale.c_str());
+		return false;
 	}
 
 	LogInfo("Saving user settings to %S\n", G->user_config.c_str());
@@ -4714,17 +5075,110 @@ void SavePersistentSettings()
 	for (auto global : persistent_variables)
 		fprintf_s(f, "%ls = %.9g\n", global->name.c_str(), global->fval);
 
+	G->user_config_dirty = false;
+
 	fclose(f);
 
 	setlocale(LC_CTYPE, G->gDefaultLocale.c_str());
+
+	return true;
 }
 
+// Append unknown persistent variables to the user config. This is safe because
+// SavePersistentSettings() rewrites the file before every config reload, so
+// anything appended here is temporary: it will disappear on the next reload
+// unless HandleUnknownPersistentSettings() appends it again.
+bool SaveUnknownPersistentSettings()
+{
+	if (unknown_variables.empty())
+		return false;
+
+	setlocale(LC_CTYPE, "en_US.UTF-8");
+
+	FILE* f;
+	wfopen_ensuring_access(&f, G->user_config.c_str(), L"a");
+	if (!f)
+	{
+		LogWarning("Unable to save unknown settings in %S\n", G->user_config.c_str());
+		setlocale(LC_CTYPE, G->gDefaultLocale.c_str());
+		return false;
+	}
+
+	LogInfo("Saving unknown user settings to %S\n", G->user_config.c_str());
+
+	for (auto& entry : unknown_variables)
+		fprintf_s(f, "%ls = %.9g\n", entry.first.c_str(), entry.second);
+
+	fclose(f);
+
+	setlocale(LC_CTYPE, G->gDefaultLocale.c_str());
+
+	return true;
+}
+
+// Handle unknown persistent variables discovered by LoadConfigFile().
+//
+// If clear_unknown_settings is disabled, unknown variables are always appended
+// to d3dx_user.ini so they are permanently preserved across config reloads.
+//
+// If clear_unknown_settings is enabled, unknown variables are given one reload
+// grace period: they are appended to d3dx_user.ini when first encountered, so
+// they can become recognised after the next reload. If they are still unknown
+// on that next reload, they are considered stale and are removed instead.
+static void HandleUnknownPersistentSettings()
+{
+	if (unknown_variables.empty())
+		return;
+
+	if (!G->clear_unknown_settings)
+	{
+		// Cleanup is disabled: keep unknown settings permanently.
+
+		// Write d3dx_user.ini only if unknown settings changed since last config reload.
+		if (G->current_unknown_settings_hash != G->last_unknown_settings_hash)
+		{
+			// Write current persistent variables to d3dx_user.ini (purge all unknowns).
+			SavePersistentSettings(true);
+			// Write unknowns to d3dx_user.ini.
+			SaveUnknownPersistentSettings();
+		}
+		ShowUnknownSettingsNotification();
+		return;
+	}
+
+	// If the unknown settings have remained unchanged across a reload,
+	// consider them stale and remove them.
+	if (G->current_unknown_settings_hash == G->last_unknown_settings_hash)
+	{
+		LogOverlayW(LOG_WARNING, L"> Cleared %d unknown user settings from d3dx_user.ini\n", unknown_variables.size());
+		unknown_variables.clear();
+		// Write current persistent variables to d3dx_user.ini (purge all unknowns).
+		SavePersistentSettings(true);
+	}
+	else
+	{
+		// First time we've seen these unknown settings: do nothing.
+		// Before config reload we've already saved them to d3dx_user.ini.
+		// This way they get a chance to become recognised again.
+	}
+
+	ShowUnknownSettingsNotification();
+}
+
+// Delete the entire persistent user config, including any unknown variables
+// retained from previous config loads.
 static void WipeUserConfig()
 {
 	G->gWipeUserConfig = false;
-	G->user_config_dirty = 0;
+	G->user_config_dirty = false;
+
+	unknown_variables.clear();
+	G->current_unknown_settings_hash = 0;
+	G->last_unknown_settings_hash = 0;
 
 	DeleteFile(G->user_config.c_str());
+
+	LogOverlayW(LOG_INFO, L"> Wiped user config file d3dx_user.ini\n");
 }
 
 static void MarkAllShadersDeferredUnprocessed()
@@ -4752,53 +5206,66 @@ void ReloadConfig(HackerDevice *device)
 
 	HackerContext *mHackerContext = device->GetHackerContext();
 
-	if (G->gWipeUserConfig)
-		WipeUserConfig();
+	{
+		// Serialize config reload against other threads that may access the global
+		// configuration state. ReloadConfig() replaces/clears many global structures,
+		// so they must not be observed in a partially reloaded state.
+		CriticalSectionGuard(&G->mCriticalSection);
 
-	SavePersistentSettings();
+		// Clears any notices currently displayed on the overlay. This ensures
+		// that any notices that haven't timed out yet (e.g. from a previous
+		// failed reload attempt) are removed so that the only messages
+		// displayed will be relevant to the current reload attempt.
+		//
+		// The shader reload is separate and will also attempt to clear old
+		// notices - ClearNotices() itself will ensure that only the first one
+		// of these actually takes effect in the current frame.
+		ClearNotices();
 
-	LogInfoW(L"Reloading " INI_FILENAME L" (EXPERIMENTAL)...\n");
+		// Clear the key bindings. There may be other things that need to be
+		// cleared as well, but for the sake of clarity I'd rather clear as
+		// many as possible inside LoadConfigFile() where they are set.
+		ClearKeyBindings();
 
-	G->gReloadConfigPending = false;
-	G->iniParamsReserved = 0;
+		LogWarningW(
+			L"\n\n"
+			L"------------------------------------------------------------------------------------------------------\n"
+			L" Reloading " INI_FILENAME L"...\n"
+			L"------------------------------------------------------------------------------------------------------\n"
+		);
 
-	// Lock the entire config reload as it touches many global structures
-	// that could potentially be accessed from other threads (e.g. deferred
-	// contexts) while we do this
-	EnterCriticalSectionPretty(&G->mCriticalSection);
+		if (G->gWipeUserConfig)
+			WipeUserConfig();
 
-	// Clears any notices currently displayed on the overlay. This ensures
-	// that any notices that haven't timed out yet (e.g. from a previous
-	// failed reload attempt) are removed so that the only messages
-	// displayed will be relevant to the current reload attempt.
-	//
-	// The shader reload is separate and will also attempt to clear old
-	// notices - ClearNotices() itself will ensure that only the first one
-	// of these actually takes effect in the current frame.
-	ClearNotices();
+		G->gReloadConfigPending = false;
+		G->iniParamsReserved = 0;
 
-	// Clear the key bindings. There may be other things that need to be
-	// cleared as well, but for the sake of clarity I'd rather clear as
-	// many as possible inside LoadConfigFile() where they are set.
-	ClearKeyBindings();
+		// Clear active command lists set, as the pointers in this set will
+		// become invalid as the config is reloaded:
+		clear_command_list_profiling();
 
-	// Clear active command lists set, as the pointers in this set will
-	// become invalid as the config is reloaded:
-	command_lists_profiling.clear();
-	command_lists_cmd_profiling.clear();
+		// Reset the counters on the global parameter save area:
+		OverrideSave.Reset(device);
 
-	// Reset the counters on the global parameter save area:
-	OverrideSave.Reset(device);
+		// Save both currently known and unknown persistent variables to d3dx_user.ini.
+		// Result is loaded back by LoadConfigFile() as final step of includes parsing.
+		if (SavePersistentSettings())
+			SaveUnknownPersistentSettings();
 
-	LoadConfigFile();
+		// Reset unknown variables map, so LoadConfigFile() could detect them from scratch.
+		ResetUnknownSettingsCache();
 
-	setlocale(LC_CTYPE, "en_US.UTF-8");
+		// Parse d3dx.ini and all includes.
+		LoadConfigFile();
 
-	optimise_command_lists(device);
+		G->current_unknown_settings_hash = HashUnknownSettings();
 
-	MarkAllShadersDeferredUnprocessed();
+		setlocale(LC_CTYPE, "en_US.UTF-8");
 
-	LeaveCriticalSection(&G->mCriticalSection);
+		optimise_command_lists(device);
+
+		MarkAllShadersDeferredUnprocessed();
+	}
 
 	// Execute the [Constants] command list in the immediate context to
 	// initialise iniParams and perform any other custom initialisation the
@@ -4820,6 +5287,15 @@ void ReloadConfig(HackerDevice *device)
 		// rather than continue to use it, issue a warning if the
 		// HackerContext doesn't exist.
 		LogOverlay(LOG_DIRE, "BUG: No HackerContext at ReloadConfig - please report this\n");
+	}
+
+	// Handle unknown persistent variables discovered by LoadConfigFile().
+	// This is done after [Constants] initialization so that the current reload
+	// has fully established which variables are recognised before deciding
+	// whether unknown variables should be retained or removed.
+	{
+		CriticalSectionGuard(&G->mCriticalSection);
+		HandleUnknownPersistentSettings();
 	}
 
 	setlocale(LC_CTYPE, G->gDefaultLocale.c_str());

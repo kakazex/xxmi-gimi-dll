@@ -21,12 +21,6 @@
 
 #include "D3D_Shaders\stdafx.h"
 
-#if MIGOTO_DX == 11
-#include "DirectX11\HookedDevice.h"
-#include "DirectX11\HookedContext.h"
-#endif // MIGOTO_DX
-
-
 // Sets the threshold for warning about IniParams size. The larger IniParams is
 // the more CPU -> GPU bandwidth we will require to update it, so we want to
 // discourage modders from picking arbitrarily high IniParams.
@@ -691,30 +685,21 @@ static UINT dxgi_format_size(DXGI_FORMAT format)
 	}
 }
 
-
-static const char* type_name(IUnknown *object)
+template <typename T>
+static const char* type_name(T* object)
 {
-	ID3D11Device1 *device;
-	ID3D11DeviceContext1 *context;
-
 	// Seems that not even try / catch is safe in all cases of this
 	// (grumble grumble poorly designed grumble...). The only cases where
 	// we should be called on an object without type information is while
 	// hooking the device and/or context, so check if it is one of those
 	// cases:
-
-	device = lookup_hooked_device((ID3D11Device1*)object);
-	if (device)
-		return "Hooked_ID3D11Device";
-	context = lookup_hooked_context((ID3D11DeviceContext1*)object);
-	if (context)
-		return "Hooked_ID3D11DeviceContext";
-
 	try {
 		return typeid(*object).name();
-	} catch (__non_rtti_object) {
+	}
+	catch (__non_rtti_object) {
 		return "<NO_RTTI>";
-	} catch(bad_typeid) {
+	}
+	catch (bad_typeid) {
 		return "<NULL>";
 	}
 }
@@ -761,8 +746,8 @@ static string BinaryToAsmText(const void *pShaderBytecode, size_t BytecodeLength
 		int hexdump = 0, bool d3dcompiler_46_compat = true)
 {
 	string comments;
-	vector<byte> byteCode(BytecodeLength);
-	vector<byte> disassembly;
+	vector<byte_t> byteCode(BytecodeLength);
+	vector<byte_t> disassembly;
 	HRESULT r;
 
 	comments = "//   using 3Dmigoto v" + string(VER_FILE_VERSION_STR) + " on " + LogTime() + "//\n";
@@ -1584,3 +1569,29 @@ extern IDXGISwapChain *last_fullscreen_swap_chain;
 #endif // MIGOTO_DX == 11
 void install_crash_handler(int level);
 float get_effective_dpi();
+uint32_t popcount(uint32_t x);
+float random(float max);
+uint64_t GetSystemTicks();
+
+class FPSCounter
+{
+public:
+	FPSCounter(float smoothing = 0.1f, float min_fps = 1.0f) : 
+		m_smoothing((std::max)(0.0f, (std::min)(smoothing, 1.0f))), // TODO C++17: m_smoothing(std::clamp(smoothing, 0.0f, 1.0f))
+		m_max_delta(static_cast<uint64_t>(1'000'000.0f / (std::max)(min_fps, 0.001f)))
+	{}
+
+	void Update(uint64_t system_tick_count);
+	float GetFPS() const;
+
+private:
+	float m_smoothing;
+	uint64_t m_max_delta;
+
+	uint64_t m_last_tick = 0;
+	float m_average_frame_time = 0.0f;
+	float m_fps = 0.0f;
+	bool m_initialized = false;
+};
+
+bool iequals(std::string_view a, std::string_view b) noexcept;

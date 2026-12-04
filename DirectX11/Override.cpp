@@ -1,7 +1,6 @@
 #include "Override.h"
 
 #include "Globals.h"
-#include "D3D11Wrapper.h"
 #include "IniHandler.h"
 
 #define _USE_MATH_DEFINES
@@ -40,13 +39,15 @@ void Override::ParseIniSection(LPCWSTR section)
 			val = GetIniFloat(section, entry->first.c_str(), FLT_MAX, NULL);
 			if (val != FLT_MAX) {
 				// Reserve space in IniParams for this variable:
-				G->iniParamsReserved = max(G->iniParamsReserved, param_idx + 1);
+				G->iniParamsReserved = std::max(G->iniParamsReserved, param_idx + 1);
 
 				mOverrideParams[OverrideParam(param_idx, param_component)] = val;
 			}
 		} else if (entry->first.c_str()[0] == L'$') {
-			if (!parse_command_list_var_name(entry->first.c_str(), &entry->ini_namespace, &var)) {
-				LogOverlayW(LOG_WARNING, L"Undeclared variable %ls\n - [%ls] @ [%ls]\n", entry->first.c_str(), section, entry->ini_namespace.c_str());
+			CommandArgumentReader args(L"preset", entry->first, section, &entry->ini_namespace, nullptr);
+			if (!args.GetVariable(var, false))
+			{
+				args.Fail();
 				continue;
 			}
 
@@ -257,12 +258,14 @@ void KeyOverrideCycle::ParseIniSection(LPCWSTR section)
 	for (entry = section_vec->begin(); entry < section_vec->end(); entry++) {
 		if (ParseIniParamName(entry->first.c_str(), &param_idx, &param_component)) {
 			// Reserve space in IniParams for this variable:
-			G->iniParamsReserved = max(G->iniParamsReserved, param_idx + 1);
+			G->iniParamsReserved = std::max(G->iniParamsReserved, param_idx + 1);
 
 			GetIniString(section, entry->first.c_str(), 0, &param_bufs[OverrideParam(param_idx, param_component)].buf);
 		} else if (entry->first.c_str()[0] == L'$') {
-			if (!parse_command_list_var_name(entry->first.c_str(), &entry->ini_namespace, &var)) {
-				LogOverlayW(LOG_WARNING, L"Undeclared variable %ls\n - [%ls] @ [%ls]\n", entry->first.c_str(), section, entry->ini_namespace.c_str());
+			CommandArgumentReader args(L"key", entry->first, section, &entry->ini_namespace, nullptr);
+			if (!args.GetVariable(var, false))
+			{
+				args.Fail();
 				continue;
 			}
 
@@ -456,7 +459,7 @@ void Override::Activate(HackerDevice *device, bool override_has_deactivate_condi
 	}
 
 	LogInfo("User key activation -->\n");
-
+	
 	if (override_has_deactivate_condition) {
 		active = true;
 		OverrideSave.Save(device, this);
@@ -515,7 +518,7 @@ void KeyOverride::DownEvent(HackerDevice *device)
 	if (type == KeyOverrideType::TOGGLE)
 		return Toggle(device);
 
-	if (type == KeyOverrideType::HOLD)
+	if (type == KeyOverrideType::HOLD && !active)
 		return Activate(device, true);
 
 	return Activate(device, false);
@@ -680,7 +683,7 @@ void OverrideTransition::UpdateTransitions(HackerDevice *wrapper)
 			if (j->first->fval != val) {
 				j->first->fval = val;
 				if (j->first->flags & VariableFlags::PERSIST)
-					G->user_config_dirty |= 1;
+					G->user_config_dirty = true;
 			}
 			LogDebugNoNL("%S=%#.2g, ", j->first->name.c_str(), val);
 			if (j->second.time == -1)

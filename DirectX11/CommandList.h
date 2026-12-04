@@ -8,6 +8,8 @@
 #include <d3d11_1.h>
 #include <DirectXMath.h>
 #include <util.h>
+#include <WICTextureLoader.h>
+#include <DDSTextureLoader.h>
 
 #include "DrawCallInfo.h"
 #include "ResourceHash.h"
@@ -18,7 +20,7 @@
 // should be more than generous - I don't want it to be too low and stifle
 // people's imagination, but I'd be very surprised if anyone ever has a
 // legitimate need to exceed this:
-#define MAX_COMMAND_LIST_RECURSION 64
+#define MAX_COMMAND_LIST_RECURSION 256
 
 // Forward declarations instead of #includes to resolve circular includes (we
 // include Hacker*.h, which includes Globals.h, which includes us):
@@ -26,6 +28,7 @@ class HackerDevice;
 class HackerContext;
 enum class FrameAnalysisOptions;
 class ResourceCopyTarget;
+class ResourceFilterTarget;
 
 struct InputLayoutElementOverride {
 	struct Match {
@@ -103,6 +106,7 @@ public:
 	LARGE_INTEGER post_time_spent;
 	unsigned pre_executions;
 	unsigned post_executions;
+	unsigned profiling_generation = 0;
 
 	virtual ~CommandListCommand() {};
 
@@ -115,14 +119,16 @@ enum class VariableFlags {
 	NONE            = 0,
 	GLOBAL          = 0x00000001,
 	PERSIST         = 0x00000002,
+	LOCKED          = 0x00000004,
 	INVALID         = (signed)0xffffffff,
 };
 SENSIBLE_ENUM(VariableFlags);
 static EnumName_t<const wchar_t *, VariableFlags> VariableFlagNames[] = {
-	{L"global", VariableFlags::GLOBAL},
+	{L"global",  VariableFlags::GLOBAL},
 	{L"persist", VariableFlags::PERSIST},
+	{L"locked",  VariableFlags::LOCKED},
 
-	{NULL, VariableFlags::INVALID} // End of list marker
+	{NULL,       VariableFlags::INVALID} // End of list marker
 };
 
 class CommandListVariable {
@@ -146,6 +152,7 @@ public:
 typedef std::unordered_map<std::wstring, class CommandListVariable> CommandListVariables;
 extern CommandListVariables command_list_globals;
 extern std::vector<CommandListVariable*> persistent_variables;
+extern std::map<std::wstring, float> unknown_variables;
 
 // The scope object is used to declare local variables in a command list. The
 // multiple levels are to isolate variables declared inside if blocks from
@@ -181,18 +188,58 @@ public:
 	LARGE_INTEGER time_spent_inclusive;
 	LARGE_INTEGER time_spent_exclusive;
 	unsigned executions;
+	unsigned profiling_generation = 0;
+
+	bool runtime_populated = false;
 
 	void clear();
+
+	bool SetSourceCommandList(CommandList* source);
+	CommandList* ResolveCommandList();
+	bool CommandList::noop();
 
 	CommandList() :
 		post(false),
 		scope(NULL)
 	{}
+
+private:
+	CommandList* source_command_list = nullptr;
 };
 
 extern std::vector<CommandList*> registered_command_lists;
 extern std::unordered_set<CommandList*> command_lists_profiling;
 extern std::unordered_set<CommandListCommand*> command_lists_cmd_profiling;
+void clear_command_list_profiling();
+
+struct InitialTexturesSnapshot
+{
+	static constexpr UINT SLOT_COUNT = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+
+	// Initial SRVs captured at the beginning of the draw.
+	// Non-null means that the slot is eligible for matching.
+	std::array<ID3D11ShaderResourceView*, SLOT_COUNT> initial_textures{};
+
+	// Hamming distance accepted for each slot during this draw.
+	std::array<uint8_t, SLOT_COUNT> hamming_distance{};
+
+	bool active = false;
+	unsigned call_number = 0;
+
+	UINT first_srv_slot = 0;
+	UINT last_srv_slot = 0;
+
+	InitialTexturesSnapshot()
+	{
+		hamming_distance.fill(65);
+	}
+
+	~InitialTexturesSnapshot();
+	void Clear();
+	void ResetMatches();
+
+	void SnapshotInitialTextures(CommandListState* state);
+};
 
 // Forward declaration to avoid circular reference since Override.h includes
 // HackerDevice.h includes HackerContext.h includes CommandList.h
@@ -439,6 +486,18 @@ static EnumName_t<const wchar_t *, CustomResourceType> CustomResourceTypeNames[]
 	{NULL, CustomResourceType::INVALID} // End of list marker
 };
 
+enum class CustomColorSpace {
+	DEFAULT = DirectX::WIC_LOADER_FLAGS::WIC_LOADER_DEFAULT,
+	SRGB    = DirectX::WIC_LOADER_FLAGS::WIC_LOADER_FORCE_SRGB,
+	LINEAR  = DirectX::WIC_LOADER_FLAGS::WIC_LOADER_IGNORE_SRGB,
+};
+static EnumName_t<const wchar_t *, CustomColorSpace> CustomColorSpaceNames[] = {
+	{L"sRGB", CustomColorSpace::SRGB},
+	{L"Linear", CustomColorSpace::LINEAR},
+
+	{NULL, CustomColorSpace::DEFAULT} // End of list marker
+};
+
 // The bind flags are usually set automatically, but there are cases where
 // these can be used to influence driver heuristics (e.g. a buffer that
 // includes a render target or UAV bind flag may be stereoised), so we allow
@@ -448,16 +507,16 @@ static EnumName_t<const wchar_t *, CustomResourceType> CustomResourceTypeNames[]
 // D3D11_BIND_FLAG, but this allows us to use parse_enum_option_string.
 enum class CustomResourceBindFlags {
 	INVALID         = 0x00000000,
-	VERTEX_BUFFER   = 0x00000001,
-	INDEX_BUFFER    = 0x00000002,
-	CONSTANT_BUFFER = 0x00000004,
-	SHADER_RESOURCE = 0x00000008,
-	STREAM_OUTPUT   = 0x00000010,
-	RENDER_TARGET   = 0x00000020,
-	DEPTH_STENCIL   = 0x00000040,
-	UNORDERED_ACCESS= 0x00000080,
-	DECODER         = 0x00000200,
-	VIDEO_ENCODER   = 0x00000400,
+	VERTEX_BUFFER   = D3D11_BIND_VERTEX_BUFFER,
+	INDEX_BUFFER    = D3D11_BIND_INDEX_BUFFER,
+	CONSTANT_BUFFER = D3D11_BIND_CONSTANT_BUFFER,
+	SHADER_RESOURCE = D3D11_BIND_SHADER_RESOURCE,
+	STREAM_OUTPUT   = D3D11_BIND_STREAM_OUTPUT,
+	RENDER_TARGET   = D3D11_BIND_RENDER_TARGET,
+	DEPTH_STENCIL   = D3D11_BIND_DEPTH_STENCIL,
+	UNORDERED_ACCESS= D3D11_BIND_UNORDERED_ACCESS,
+	DECODER         = D3D11_BIND_DECODER,
+	VIDEO_ENCODER   = D3D11_BIND_VIDEO_ENCODER,
 };
 SENSIBLE_ENUM(CustomResourceBindFlags);
 static EnumName_t<const wchar_t *, CustomResourceBindFlags> CustomResourceBindFlagNames[] = {
@@ -473,6 +532,44 @@ static EnumName_t<const wchar_t *, CustomResourceBindFlags> CustomResourceBindFl
 	{L"video_encoder", CustomResourceBindFlags::VIDEO_ENCODER},
 	{NULL, CustomResourceBindFlags::INVALID} // End of list marker
 };
+
+enum class DataCacheBindFlags {
+	INVALID = 0x00000000,
+	VERTEX_BUFFER = D3D11_BIND_VERTEX_BUFFER,
+	INDEX_BUFFER = D3D11_BIND_INDEX_BUFFER,
+	CONSTANT_BUFFER = D3D11_BIND_CONSTANT_BUFFER,
+
+	ALL_MASK = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER | D3D11_BIND_CONSTANT_BUFFER,
+};
+SENSIBLE_ENUM(DataCacheBindFlags);
+static EnumName_t<const wchar_t*, DataCacheBindFlags> DataCacheBindFlagNames[] = {
+	{L"vertex_buffer", DataCacheBindFlags::VERTEX_BUFFER},
+	{L"index_buffer", DataCacheBindFlags::INDEX_BUFFER},
+	{L"constant_buffer", DataCacheBindFlags::CONSTANT_BUFFER},
+	{L"all", DataCacheBindFlags::ALL_MASK},
+	{NULL, DataCacheBindFlags::INVALID} // End of list marker
+};
+
+class ResourceFilter
+{
+public:
+	wstring name;
+	bool is_empty = true;
+
+	uint64_t match_dhash = 0;
+	DXGI_FORMAT match_format = DXGI_FORMAT_UNKNOWN;
+	float match_confidence = 0.75f;
+
+	ResourceFilter* ResolveFilter();
+	bool SetSource(ResourceFilter* source);
+	void CopyMetadataFrom(const ResourceFilter& src);
+
+private:
+	ResourceFilter* source_filter = nullptr;
+};
+
+typedef std::unordered_map<std::wstring, class ResourceFilter> ResourceFilters;
+extern ResourceFilters resourceFilters;
 
 // The ResourcePool holds a pool of cached resources for when a single copy
 // operation or a custom resource may be copied to from multiple distinct
@@ -538,6 +635,7 @@ public:
 	CustomResourceBindFlags override_bind_flags;
 	ResourceMiscFlags override_misc_flags;
 	DXGI_FORMAT override_format;
+	CustomColorSpace override_color_space;
 	int override_width;
 	int override_height;
 	int override_depth;
@@ -572,6 +670,9 @@ public:
 	void expire(ID3D11Device *mOrigDevice1, ID3D11DeviceContext *mOrigContext1);
 
 private:
+	bool HasPNGsRGBChunk(wstring filename);
+	DirectX::WIC_LOADER_FLAGS GetWICFlags(wstring filename);
+	DirectX::DDS_LOADER_FLAGS GetDDSFlags();
 	void LoadFromFile(ID3D11Device *mOrigDevice);
 	void LoadBufferFromFile(ID3D11Device *mOrigDevice);
 	void SubstantiateBuffer(ID3D11Device *mOrigDevice, void **buf, DWORD size);
@@ -616,6 +717,13 @@ struct PoolElement
 		Mixed,
 	};
 
+	enum class ResetType
+	{
+		All,
+		Resource,
+		Variable
+	};
+
 	Type type = Type::None;
 	CustomResource* resource = nullptr;      // Lifetime managed by global resource registry `customResources`.
 	CommandListVariable* variable = nullptr; // Lifetime managed by global variable registry `command_list_globals`.
@@ -635,8 +743,10 @@ public:
 	PoolIndexType index_type = PoolIndexType::RING;
 	bool lazy_initialization = true;
 	bool element_type_switch_reset = true;
-	unsigned keep_alive_frames = UINT32_MAX;
+	bool allocate_slot_on_missing = false;
+	unsigned expiration_timeout_frames = UINT32_MAX;
 	bool reset_expired_elements = false;
+	bool read_refreshes_expiration = false;
 	uint32_t spatial_radius = 0;
 
 	CustomResource* resource_template = nullptr;
@@ -648,13 +758,14 @@ public:
 	size_t GetElementIndex(float id, bool use_ring_index, bool is_assignment);
 	CustomResource* GetResource(float id, bool template_lookup, bool use_ring_index, bool is_assignment);
 	CommandListVariable* GetVariable(float id, bool template_lookup, bool use_ring_index, bool is_assignment);
-	size_t GetPoolSize() const;
+	size_t GetPoolSize();
+	unsigned GetLastUpdateFrame(float id, bool use_ring_index);
 
-	void SetSourcePool(CustomResourcePool* source);
-	const CustomResourcePool* ResolvePool() const;
+	bool SetSourcePool(CustomResourcePool* source);
+	CustomResourcePool* ResolvePool();
 	void CopyMetadataFrom(const CustomResourcePool& other);
 
-	void ResetElements();
+	void ResetElements(PoolElement::ResetType reset_type = PoolElement::ResetType::All);
 	void ResetPool(bool reset_elements = true);
 
 private:
@@ -666,7 +777,7 @@ private:
 
 	void ResetResource(CustomResource* custom_resource);
 	void ResetVariable(CommandListVariable* variable);
-	void ResetElement(size_t pool_index);
+	void ResetElement(size_t pool_index, PoolElement::ResetType reset_type = PoolElement::ResetType::All);
 
 	void PostponeExpiration(PoolSlot& pool_slot, bool is_assignment);
 	void ExpireElements();
@@ -686,6 +797,13 @@ private:
 
 typedef std::unordered_map<std::wstring, CustomResourcePool> CustomResourcePools;
 extern CustomResourcePools customResourcePools;
+
+// Bind flags of a custom resource referenced into another custom resource or
+// pool depend on where that destination is referenced in turn, which may be
+// parsed later (section parse order is arbitrary). Edges are collected while
+// parsing and resolved to a fixed point once every command list is parsed.
+void ClearDeferredBindFlags();
+void PropagateDeferredBindFlags();
 
 // Forward declaration since TextureOverride also contains a command list
 struct TextureOverride;
@@ -752,37 +870,51 @@ static EnumName_t<const wchar_t*, ResourceCopyTargetType> ResourceCopyTargetType
 	{NULL, ResourceCopyTargetType::INVALID} // End of list marker
 };
 
-enum class ResourceCopyTargetEvaluationMode : uint16_t {
-	INVALID                = 0b0000000000000000, // 0x0000
-	// RESOURCE
-	RESOURCE               = 0b0000000000000001, // 0x0001
-	RESOURCE_IDENTITY      = 0b0000000000000010, // 0x0002
-	RESOURCE_STRIDE        = 0b0000000000000100, // 0x0004
-	RESOURCE_SOURCE_STRIDE = 0b0000000000001000, // 0x0008
-	RESOURCE_SIZE          = 0b0000000000010000, // 0x0010
-	RESOURCE_OFFSET        = 0b0000000000100000, // 0x0020
-	RESOURCE_REGION_HASH   = 0b0000000001000000, // 0x0040
-	RESOURCE_SPATIAL_HASH  = 0b0000000010000000, // 0x0080
-	//                       0b0000000100000000, // 0x0100
+enum class ResourceCopyTargetEvaluationMode : uint32_t {
+	INVALID                   = 0b00000000000000000000000000000000,
 
-	RESOURCE_MASK          = 0b0000000111111111,
+	// RESOURCE
+	RESOURCE                  = 0b00000000000000000000000000000001,
+	RESOURCE_IDENTITY         = 0b00000000000000000000000000000010,
+	RESOURCE_STRIDE           = 0b00000000000000000000000000000100,
+	RESOURCE_SOURCE_STRIDE    = 0b00000000000000000000000000001000,
+	RESOURCE_SIZE             = 0b00000000000000000000000000010000,
+	RESOURCE_OFFSET           = 0b00000000000000000000000000100000,
+	RESOURCE_REGION_HASH      = 0b00000000000000000000000001000000,
+	RESOURCE_SPATIAL_HASH     = 0b00000000000000000000000010000000,
+	RESOURCE_REGION           = 0b00000000000000000000000100000000,
+	RESOURCE_FORMAT           = 0b00000000000000000000001000000000,
+	RESOURCE_WIDTH            = 0b00000000000000000000010000000000,
+	RESOURCE_HEIGHT           = 0b00000000000000000000100000000000,
+	RESOURCE_ARRAY            = 0b00000000000000000001000000000000,
+	RESOURCE_MIPS             = 0b00000000000000000010000000000000,
+	RESOURCE_BIND_FLAGS       = 0b00000000000000000100000000000000,
+	// Placeholder            = 0b00000000000000001000000000000000,
+	RESOURCE_HAMMING_DISTANCE = 0b00000000000000010000000000000000,
+	// Placeholder            = 0b00000000000000100000000000000000,
+	RESOURCE_MASK             = 0b00000000000000111111111111111111,
 
 	// POOL
-	POOL_IDENTITY          = 0b0000001000000000, // 0x0200
-	POOL_SIZE              = 0b0000010000000000, // 0x0400
-	POOL_INDEX             = 0b0000100000000000, // 0x0800
-	POOL_FULL_RANGE        = 0b0001000000000000, // 0x1000
-	
-	POOL_MASK              = 0b0001111000000000,
+	POOL_IDENTITY             = 0b00000000000001000000000000000000,
+	POOL_SIZE                 = 0b00000000000010000000000000000000,
+	POOL_INDEX                = 0b00000000000100000000000000000000,
+	POOL_FULL_RANGE_RESOURCE  = 0b00000000001000000000000000000000,
+	POOL_FULL_RANGE_VARIABLE  = 0b00000000010000000000000000000000,
+	POOL_LAST_FRAME           = 0b00000000100000000000000000000000,
+	POOL_RANGE                = 0b00000001000000000000000000000000, // PoolFoo[$a:$b]
+
+	POOL_MASK                 = 0b00000001111111000000000000000000,
 
 	// VARIABLE
-	VARIABLE               = 0b0010000000000000, // 0x2000
+	VARIABLE                  = 0b00000010000000000000000000000000,
 
 	// LAYOUT
-	LAYOUT_ELEMENT_FORMAT  = 0b0100000000000000, // 0x4000
-	LAYOUT_ELEMENT_OFFSET  = 0b1000000000000000, // 0x8000
-	
-	LAYOUT_MASK            = 0b1100000000000000
+	LAYOUT_ELEMENT_FORMAT     = 0b00000100000000000000000000000000,
+	LAYOUT_ELEMENT_OFFSET     = 0b00001000000000000000000000000000,
+
+	// PIPELINE SLOT
+	SLOT_RANGE                = 0b00010000000000000000000000000000, // ps-t[$a:$b]
+	SLOT_FILTER               = 0b00100000000000000000000000000000, // ps-t[FilterA]
 };
 SENSIBLE_ENUM(ResourceCopyTargetEvaluationMode);
 static EnumName_t<const wchar_t*, ResourceCopyTargetEvaluationMode> ResourceCopyTargetEvaluationModeNames[] = {
@@ -794,11 +926,21 @@ static EnumName_t<const wchar_t*, ResourceCopyTargetEvaluationMode> ResourceCopy
 	{L"ResourceOffset", ResourceCopyTargetEvaluationMode::RESOURCE_OFFSET},
 	{L"ResourceRegionHash", ResourceCopyTargetEvaluationMode::RESOURCE_REGION_HASH},
 	{L"ResourceSpatialHash", ResourceCopyTargetEvaluationMode::RESOURCE_SPATIAL_HASH},
+	{L"ResourceFormat", ResourceCopyTargetEvaluationMode::RESOURCE_FORMAT},
+	{L"ResourceWidth", ResourceCopyTargetEvaluationMode::RESOURCE_WIDTH},
+	{L"ResourceHeight", ResourceCopyTargetEvaluationMode::RESOURCE_HEIGHT},
+	{L"ResourceArray", ResourceCopyTargetEvaluationMode::RESOURCE_ARRAY},
+	{L"ResourceMips", ResourceCopyTargetEvaluationMode::RESOURCE_MIPS},
+	{L"ResourceHammingDistance", ResourceCopyTargetEvaluationMode::RESOURCE_HAMMING_DISTANCE},
+	{L"ResourceBindFlags", ResourceCopyTargetEvaluationMode::RESOURCE_BIND_FLAGS},
 
 	{L"PoolIdentity", ResourceCopyTargetEvaluationMode::POOL_IDENTITY},
 	{L"PoolSize", ResourceCopyTargetEvaluationMode::POOL_SIZE},
 	{L"PoolIndex", ResourceCopyTargetEvaluationMode::POOL_INDEX},
-	{L"PoolFullRange", ResourceCopyTargetEvaluationMode::POOL_FULL_RANGE},
+	{L"PoolFullRangeResource", ResourceCopyTargetEvaluationMode::POOL_FULL_RANGE_RESOURCE},
+	{L"PoolFullRangeVariable", ResourceCopyTargetEvaluationMode::POOL_FULL_RANGE_VARIABLE},
+	{L"PoolRange", ResourceCopyTargetEvaluationMode::POOL_RANGE},
+	{L"SlotRange", ResourceCopyTargetEvaluationMode::SLOT_RANGE},
 
 	{L"Variable", ResourceCopyTargetEvaluationMode::VARIABLE},
 
@@ -818,6 +960,9 @@ struct MemberArg
 		Signed,
 		Unsigned,
 		String,
+		Hash,
+		Resource,
+		Filter,
 	};
 
 	Type type = Type::None;
@@ -825,8 +970,9 @@ struct MemberArg
 	unique_ptr<CommandListExpression> expression;
 
 	std::wstring constant_string;
-
-	bool ParseAs(Type parse_type, const wstring* ini_namespace, CommandListScope* scope);
+	uint64_t constant_hash;
+	std::unique_ptr<ResourceCopyTarget> resource;
+	std::unique_ptr<ResourceFilterTarget> filter;
 
 	float GetValue(CommandListState* state);
 	const std::wstring& GetString() const;
@@ -838,9 +984,106 @@ enum class IniParserResult : uint8_t {
 	SYNTAX_ERROR = 2,
 };
 
-class ResourceCopyTarget {
-	static constexpr size_t MAX_MEMBER_ARGS_COUNT = 4;
+
+class SyntaxTarget
+{
 public:
+	static constexpr size_t MAX_MEMBER_ARGS_COUNT = 4;
+	std::array<MemberArg, MAX_MEMBER_ARGS_COUNT> member_args{};
+
+private:
+	static IniParserResult extract_arguments(const wchar_t* target, size_t& length, const wchar_t*& args_start, const wchar_t*& args_end);
+	static bool suffix_equals(const wchar_t* str, size_t len, const wchar_t* suffix, size_t suffix_len);
+
+protected:
+
+    template<typename Mode>
+    struct MemberInfo {
+        const wchar_t* keyword;
+        size_t len;
+        Mode mode;
+        std::array<MemberArg::Type, MAX_MEMBER_ARGS_COUNT> args{};
+
+        size_t num_args() const
+        {
+            size_t n = 0;
+            while (n < args.size() && args[n] != MemberArg::Type::None)
+                ++n;
+            return n;
+        }
+    };
+
+    template<typename Mode>
+    bool ParseMemberArguments(
+        const MemberInfo<Mode>& member,
+        const wchar_t* args_start,
+        const wchar_t* args_end,
+        const wstring* ini_namespace,
+        CommandListScope* scope);
+
+	template<typename Mode, size_t N>
+	IniParserResult ParseTargetMember(
+		const MemberInfo<Mode>(&members)[N],
+		const wchar_t*& target,
+		size_t& length,
+		wstring& temp_target,
+		Mode& evaluation_mode,
+		const wstring* ini_namespace,
+		CommandListScope* scope);
+};
+
+
+enum class ShaderTargetEvaluationMode : uint32_t {
+	INVALID            = 0b00000000000000000000000000000000,
+
+	SHADER             = 0b00000000000000000000000000000001,
+
+	DCL_CB_MASK        = 0b00000000000000000000000000000010,
+	DCL_CB_TYPE        = 0b00000000000000000000000000000100,
+	DCL_CB_SIZE        = 0b00000000000000000000000000001000,
+
+	DCL_SRV_MASK       = 0b00000000000000000000000000010000,
+	DCL_SRV_TYPE       = 0b00000000000000000000000000100000,
+	DCL_SRV_DIMENSION  = 0b00000000000000000000000001000000,
+	DCL_SRV_STRIDE     = 0b00000000000000000000000010000000,
+
+	DCL_CB_SLOT_COUNT  = 0b00000000000000000000000100000000,
+	DCL_CB_FIRST_SLOT  = 0b00000000000000000000001000000000,
+	DCL_CB_LAST_SLOT   = 0b00000000000000000000010000000000,
+
+	DCL_SRV_SLOT_COUNT = 0b00000000000000000000100000000000,
+	DCL_SRV_FIRST_SLOT = 0b00000000000000000001000000000000,
+	DCL_SRV_LAST_SLOT  = 0b00000000000000000010000000000000,
+};
+SENSIBLE_ENUM(ShaderTargetEvaluationMode);
+//static EnumName_t<const wchar_t*, ShaderTargetEvaluationMode> ShaderTargetEvaluationModeNames[] = {
+//	{L"Shader", ShaderTargetEvaluationMode::SHADER},
+//
+//	{NULL, ShaderTargetEvaluationMode::INVALID} // End of list marker
+//};
+
+
+class ShaderTarget : public SyntaxTarget
+{
+public:
+	using MemberInfo = SyntaxTarget::MemberInfo<ShaderTargetEvaluationMode>;
+
+	ShaderTargetEvaluationMode evaluation_mode = ShaderTargetEvaluationMode::SHADER;
+	wchar_t shader_type = L'\0';
+
+	bool ParseTarget(const wchar_t* target, bool is_source, const wstring* ini_namespace, CommandListScope* scope);
+
+private:
+	IniParserResult ParseTargetMember(const wchar_t*& target, size_t& length, wstring& temp_target, const wstring* ini_namespace, CommandListScope* scope);
+	IniParserResult ParseShaderPipelineSlot(const wchar_t*& target, size_t length, bool is_source);
+};
+
+
+class ResourceCopyTarget : public SyntaxTarget
+{
+public:
+    using MemberInfo = SyntaxTarget::MemberInfo<ResourceCopyTargetEvaluationMode>;
+
 	ResourceCopyTargetType type = ResourceCopyTargetType::INVALID;
 	ResourceCopyTargetEvaluationMode evaluation_mode = ResourceCopyTargetEvaluationMode::RESOURCE;
 	wchar_t shader_type = L'\0';
@@ -849,11 +1092,34 @@ public:
 	CustomResourcePool* custom_resource_pool = nullptr;
 	std::unique_ptr<CommandListExpression> pool_dynamic_index_expression = nullptr;
 
-	std::array<MemberArg, MAX_MEMBER_ARGS_COUNT> member_args{};
+	// Pipeline slot given as an expression (ps-t[$i]); slot is resolved
+	// at runtime and must stay below max_slot:
+	std::unique_ptr<CommandListExpression> slot_expression = nullptr;
+	unsigned max_slot = 0;
+
+	// Inclusive bounds for SLOT_RANGE (ps-t[$a:$b]) and POOL_RANGE
+	// (PoolFoo[$a:$b]) targets. Null for a bare "ps-t" / "PoolFoo" side,
+	// which inherits the other side's bounds:
+	std::unique_ptr<CommandListExpression> range_start = nullptr;
+	std::unique_ptr<CommandListExpression> range_end = nullptr;
+
+	ResourceFilter* slot_filter = nullptr;
 
 	bool forbid_view_cache = false;
 
-	bool ParseTarget(const wchar_t *target, bool is_source, const wstring *ini_namespace, CommandListScope* scope);
+	// allow_range: accept ps-t[$a:$b] / PoolFoo[$a:$b] / bare ps-t targets,
+	// only meaningful for commands that iterate the range.
+	bool ParseTarget(const wchar_t *target, bool is_source, const wstring *ini_namespace, CommandListScope* scope, bool allow_custom = true, bool allow_range = false);
+	bool IsRange() const;
+
+	// Slot for this draw, or UINT_MAX (with a warning) if a dynamic slot
+	// expression is out of range:
+	unsigned ResolveSlot(CommandListState *state);
+	// Range bounds for this draw; false (with a warning) if invalid. Pool
+	// bounds may be negative or past the end, they wrap like PoolFoo[-1]:
+	bool ResolveRange(CommandListState *state, int *first, unsigned *count);
+	// Pool size or slot count, whichever bounds this target's range:
+	unsigned RangeLimit();
 
 	void SetCustomResource(CustomResource* resource);
 
@@ -862,6 +1128,7 @@ public:
 
 	CustomResource* GetCustomResource(CommandListState* state, bool is_assignment = false);
 	CommandListVariable* GetPoolVariable(CommandListState* state, bool is_assignment = false);
+	ResourceFilter* GetSlotFilter() { return slot_filter ? slot_filter->ResolveFilter() : nullptr; };
 
 	ID3D11Resource *GetResource(CommandListState *state,
 			ID3D11View **view,
@@ -890,16 +1157,24 @@ public:
 	float GetResourceOffset(CommandListState* state);
 	float GetResourceRegionHash(CommandListState* state);
 	float GetResourceSpatialHash(CommandListState* state);
+	float GetResourceFormat(CommandListState* state);
+	float GetResourceWidth(CommandListState* state);
+	float GetResourceHeight(CommandListState* state);
+	float GetResourceArray(CommandListState* state);
+	float GetResourceMips(CommandListState* state);
+	float GetResourceHammingDistance(CommandListState* state);
+	D3D11_BIND_FLAG GetResourceBindFlags(CommandListState *state);
+	float GetPoolElementLastFrame(CommandListState* state);
 
 	D3D11_BIND_FLAG BindFlags(CommandListState *state, D3D11_RESOURCE_MISC_FLAG *misc_flags=NULL);
 
 private:
+	bool AcceptParsedTarget(IniParserResult ret, bool allow_range) const;
+	bool ParseRangeBounds(const wstring& text, size_t colon, const wstring* ini_namespace, CommandListScope* scope);
 	IniParserResult ParseTargetPrefix(const wchar_t*& target, size_t& length);
-	IniParserResult GetNextArgument(const wchar_t*& arg_start, const wchar_t* args_end, std::wstring& text);
-	bool ParseMemberArgument(const std::wstring& text, const std::wstring* ini_namespace, CommandListScope* scope, MemberArg& arg);
-	IniParserResult ParseTargetMemberArguments(const wchar_t*& target, size_t& length, const wstring* ini_namespace, CommandListScope* scope, size_t& num_args);
 	IniParserResult ParseTargetMember(const wchar_t*& target, size_t& length, wstring& temp_target, const wstring* ini_namespace, CommandListScope* scope);
-	IniParserResult ParseTargetPipelineSlot(const wchar_t*& target, size_t length, bool is_source);
+	IniParserResult ParseTargetPipelineSlot(const wchar_t*& target, size_t length, bool is_source, const wstring* ini_namespace, CommandListScope* scope);
+	IniParserResult ParseTargetSlotExpression(const wchar_t* text, size_t length, const wstring* ini_namespace, CommandListScope* scope);
 	IniParserResult ParseTargetCustomResource(const wchar_t*& target, size_t length, const wstring* ini_namespace, CommandListScope* scope);
 	IniParserResult ParseTargetPool(const wchar_t*& target, size_t length, const wstring* ini_namespace, CommandListScope* scope, bool is_source);
 
@@ -908,22 +1183,26 @@ private:
 };
 
 enum class ResourceCopyOptions {
-	INVALID         = 0,
-	COPY            = 0x00000001,
-	REFERENCE       = 0x00000002,
-	UNLESS_NULL     = 0x00000004,
-	RESOLVE_MSAA    = 0x00000008,
-	MONO            = 0x00000020,
-	COPY_DESC       = 0x00000080,
-	SET_VIEWPORT    = 0x00000100,
-	NO_VIEW_CACHE   = 0x00000200,
-	RAW_VIEW        = 0x00000400,
+	INVALID         = 0b0000000000000000,
 
-	COPY_MASK       = 0x000000c9, // Anything that implies a copy
-	COPY_TYPE_MASK  = 0x000000cb, // Anything that implies a copy or a reference
+	COPY            = 0b0000000000000001,
+	RESOLVE_MSAA    = 0b0000000000001000,
+	COPY_DESC       = 0b0000000010000000,
+	REFERENCE       = 0b0000000000000010,
+	
+	COPY_MASK       = 0b0000000011001001, // Anything that implies a copy
+	COPY_TYPE_MASK  = 0b0000000011001011, // Anything that implies a copy or a reference
+
+	UNLESS_NULL     = 0b0000000000000100,
+	MONO            = 0b0000000000100000,
+	SET_VIEWPORT    = 0b0000000100000000,
+	NO_VIEW_CACHE   = 0b0000001000000000,
+	RAW_VIEW        = 0b0000010000000000,
+	
+	UNKNOWN         = 0b1000000000000000, // Parsing encountered unknown options
 };
 SENSIBLE_ENUM(ResourceCopyOptions);
-static EnumName_t<wchar_t *, ResourceCopyOptions> ResourceCopyOptionNames[] = {
+static EnumName_t<const wchar_t *, ResourceCopyOptions> ResourceCopyOptionNames[] = {
 	{L"copy", ResourceCopyOptions::COPY},
 	{L"ref", ResourceCopyOptions::REFERENCE},
 	{L"reference", ResourceCopyOptions::REFERENCE},
@@ -959,6 +1238,91 @@ static EnumName_t<wchar_t *, ResourceCopyOptions> ResourceCopyOptionNames[] = {
 // overwrite - instead of creating a new resource for a copy operation, overwrite the resource already assigned to the destination (if it exists and is compatible)
 
 
+enum class ResourceFilterTargetType : uint32_t {
+	INVALID = 0b00000000000000000000000000000000,
+
+	FILTER = 0b00000000000000000000000000000001,
+	EMPTY = 0b00000000000000000000000000000010,
+};
+SENSIBLE_ENUM(ResourceFilterTargetType);
+static EnumName_t<const wchar_t*, ResourceFilterTargetType> ResourceFilterTypeNames[] = {
+	{L"Filter", ResourceFilterTargetType::FILTER},
+	{L"Empty", ResourceFilterTargetType::EMPTY},
+
+	{NULL, ResourceFilterTargetType::INVALID} // End of list marker
+};
+
+enum class ResourceFilterTargetEvaluationMode : uint32_t {
+	INVALID         = 0b00000000000000000000000000000000,
+
+	FILTER_IDENTITY = 0b00000000000000000000000000000001,
+	FORMAT          = 0b00000000000000000000000000000010,
+	CONFIDENCE      = 0b00000000000000000000000000000100,
+};
+SENSIBLE_ENUM(ResourceFilterTargetEvaluationMode);
+static EnumName_t<const wchar_t*, ResourceFilterTargetEvaluationMode> ResourceFilterTargetEvaluationModeNames[] = {
+	{L"FilterIdentity", ResourceFilterTargetEvaluationMode::FILTER_IDENTITY},
+	{L"Format", ResourceFilterTargetEvaluationMode::FORMAT},
+	{L"Confidence", ResourceFilterTargetEvaluationMode::CONFIDENCE},
+
+	{NULL, ResourceFilterTargetEvaluationMode::INVALID} // End of list marker
+};
+
+class ResourceFilterTarget : public SyntaxTarget
+{
+public:
+	using MemberInfo = SyntaxTarget::MemberInfo<ResourceFilterTargetEvaluationMode>;
+
+	ResourceFilterTargetType type = ResourceFilterTargetType::INVALID;
+	ResourceFilterTargetEvaluationMode evaluation_mode = ResourceFilterTargetEvaluationMode::INVALID;
+
+	bool ParseTarget(const wchar_t* target, bool is_source, const wstring* ini_namespace, CommandListScope* scope);
+	ResourceFilter* GetFilter() { return filter ? filter->ResolveFilter() : nullptr; }
+
+	float GetFilterId(CommandListState* state);
+
+	ResourceFilter* filter = nullptr;
+
+private:
+	IniParserResult ParseTargetPrefix(const wchar_t*& target, size_t& length);
+	IniParserResult ParseTargetMember(const wchar_t*& target, size_t& length, wstring& temp_target, const wstring* ini_namespace, CommandListScope* scope);
+};
+
+
+class ResourceFilterCopyOperation : public CommandListCommand {
+public:
+	ResourceFilterTarget src;
+	ResourceFilterTarget dst;
+	ResourceCopyOptions options;
+
+	void CopyFilterToFilter(CommandListState* state);
+
+	void run(CommandListState*) override;
+
+private:
+	ResourceFilter* failed_root = nullptr;
+};
+
+
+// What a ResourceCopyOperation would have bound to its destination slot,
+// collected by a batch so several slots can be set with one call. The
+// references are owned by the batch.
+struct DeferredBinding {
+	ID3D11Resource *resource = nullptr;
+	ID3D11View *view = nullptr;
+	UINT offset = 0;   // Constant buffers only, in bytes
+	UINT size = 0;
+	bool assigned = false; // false: unless_null kept the current binding
+};
+
+// Which side of a batchable copy the batch owns:
+// a bind batch drives the destination slot, a fetch batch reads the source.
+// Everything in the optimiser that differs between the two is selected by this.
+enum class BatchDirection {
+	Bind,
+	Fetch,
+};
+
 class ResourceCopyOperation : public CommandListCommand {
 public:
 	ResourceCopyTarget src;
@@ -969,6 +1333,10 @@ public:
 	ResourcePool resource_pool;
 	ID3D11View *cached_view;
 
+	// Set by ShaderResourceBindBatch while it runs this operation: the
+	// resolved binding is handed back through here instead of being bound.
+	DeferredBinding *deferred = nullptr;
+
 	ResourceCopyOperation();
 	~ResourceCopyOperation();
 
@@ -976,6 +1344,122 @@ public:
 	void CopyResourceToPool(CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_src_size);
 
 	void run(CommandListState*) override;
+	// Used by ShaderResourceFetchBatch, which fetched the source itself:
+	virtual void RunWithSource(CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view);
+	// The slot a batch groups this operation by.
+	// A folded if/elif/else chain overrides it:
+	// the slot it drives is its branches', not its own.
+	virtual const ResourceCopyTarget& BatchTarget(BatchDirection direction) const;
+	virtual bool IsBatchable() const { return true; }
+
+private:
+	void SetOrDeferResource(CommandListState* state, ID3D11Resource* res, ID3D11View* view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_size);
+};
+
+// Adjacent resource copies between a contiguous range of shader resource
+// slots and custom resources, merged by the optimiser into a single
+// XXGet/SetShaderResources call. The operations still resolve their own
+// views and run in ini order, so duplicate slots and unless_null keep their
+// sequential meaning.
+class ShaderResourceBatch : public CommandListCommand {
+public:
+	wchar_t shader_type = L'\0';
+	unsigned first_slot = 0;
+	unsigned count = 0;
+	// Bind only: at least one operation is unless_null, so the batch reads
+	// the current bindings of its whole range first and only overwrites the
+	// slots whose operation actually assigned something. Everything else
+	// (unless_null slots with a null source, gaps between slots) is written
+	// back as it was:
+	bool prefetch_current_bindings = false;
+	std::vector<std::shared_ptr<ResourceCopyOperation>> operations;
+};
+
+// "<stage>-tN = ref ResourceFoo" lines: one XXSetShaderResources
+class ShaderResourceBindBatch : public ShaderResourceBatch {
+public:
+	void run(CommandListState*) override;
+};
+
+// "ResourceFoo = ref <stage>-tN" lines: one XXGetShaderResources
+class ShaderResourceFetchBatch : public ShaderResourceBatch {
+public:
+	void run(CommandListState*) override;
+};
+
+// One branch of an if/elif/else chain folded into a ConditionalSlotCopyOperation:
+// condition is NULL for the unconditional terminal branch,
+// the else, or the "no branch taken" sentinel below.
+// op is NULL when that branch makes no assignment at all:
+// a missing else leaves the current binding, the same as unless_null.
+struct ConditionalSlotBranch {
+	CommandListExpression *condition;
+	std::shared_ptr<ResourceCopyOperation> op;
+};
+
+// A chain of if/elif/else where every reachable branch targets the same slot,
+// always a fixed one, folded by the optimiser into a single operation.
+// It can then sit inside a ShaderResourceBindBatch/FetchBatch,
+// instead of acting as a hard break.
+//
+// The conditions are evaluated at run time, and whichever branch matched runs.
+// Its own dst/src are never used:
+// the copy belongs to the branch, and the batch groups by BatchTarget().
+class ConditionalSlotCopyOperation : public ResourceCopyOperation {
+public:
+	BatchDirection direction = BatchDirection::Bind;
+	std::vector<ConditionalSlotBranch> branches;
+	// The chain this was folded from, held for two reasons:
+	// `branches` points into its CommandListExpressions,
+	// and an operation left out of a batch goes back in as the chain itself:
+	std::shared_ptr<CommandListCommand> source_if;
+
+	void run(CommandListState*) override;
+	void RunWithSource(CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view) override;
+	const ResourceCopyTarget& BatchTarget(BatchDirection direction) const override;
+
+private:
+	// The branch whose condition holds, or NULL when no branch is taken:
+	ConditionalSlotBranch* MatchingBranch(CommandListState *state);
+};
+
+void merge_shader_resource_batches(CommandList *command_list);
+
+// "<stage>-t[$a:$b] = ref PoolFoo[$c:$d]" / "= ref ResourceFoo" / "= null" and
+struct SlotRangeBindings;
+
+// "PoolFoo[$c:$d] = ref <stage>-t[$a:$b]" for t, u and cb slots. Bounds are
+// evaluated per run and the whole range goes through one XXGet/Set call.
+class SlotRangeCopyOperation : public CommandListCommand {
+public:
+	ResourceCopyTarget src;
+	ResourceCopyTarget dst;
+	ResourceCopyOptions options = ResourceCopyOptions::INVALID;
+
+	~SlotRangeCopyOperation();
+
+	void run(CommandListState*) override;
+	bool optimise(HackerDevice *device) override;
+
+private:
+	// One cached view per slot for binds that need a view of the slot's
+	// type created for the source resource:
+	std::vector<ID3D11View*> cached_views;
+	// Plain ref copies are done inline; anything else runs a regular
+	// single slot operation per slot and only shares the bind call:
+	std::vector<std::unique_ptr<ResourceCopyOperation>> slot_ops;
+
+	bool UsesSlotOps() const;
+	ResourceCopyOperation* SlotOp(unsigned index, unsigned slot);
+	void RunBind(CommandListState *state, unsigned first, unsigned count, int pool_first);
+	void RunFetch(CommandListState *state, unsigned first, unsigned count, int pool_first);
+	// One slot of the range each, index into the bindings and slot on the
+	// pipeline. The fetch pair borrows the slot's resource from the caller:
+	void BindSlotOp(CommandListState *state, SlotRangeBindings &bindings, unsigned index, unsigned slot, CustomResource *source);
+	void BindSlotRef(CommandListState *state, SlotRangeBindings &bindings, unsigned index, unsigned slot, CustomResource *source);
+	void FetchSlotOp(CommandListState *state, const SlotRangeBindings &bindings, unsigned index, unsigned slot, CustomResource *element, ID3D11Resource *resource);
+	void FetchSlotRef(CommandListState *state, const SlotRangeBindings &bindings, unsigned index, unsigned slot, CustomResource *element, ID3D11Resource *resource);
+	ID3D11View* ViewForSlot(CommandListState *state, unsigned index, ID3D11Resource *resource, ID3D11View *src_view);
 };
 
 class PoolCopyOperation : public CommandListCommand {
@@ -987,6 +1471,39 @@ public:
 	void CopyPoolToPool(CommandListState* state);
 
 	void run(CommandListState*) override;
+
+private:
+	CustomResourcePool* failed_root = nullptr;
+};
+
+class SnapshotInitialTexturesOperation : public CommandListCommand
+{
+public:
+	void run(CommandListState* state) override;
+};
+
+class RestoreInitialTexturesOperation : public ResourceCopyOperation
+{
+public:
+	RestoreInitialTexturesOperation();
+
+	void run(CommandListState* state) override;
+
+	bool IsBatchable() const override { return false; }
+};
+
+class SlotFilterOperation : public ResourceCopyOperation
+{
+public:
+	static constexpr UINT SLOT_COUNT = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+
+	void ReplaceBestMatchingTextures(CommandListState* state, ID3D11Resource* source_resource, ID3D11View* source_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_size, const std::array<uint8_t, SLOT_COUNT>& distances, unsigned best_distance);
+
+	void OverrideMatchingTextures(CommandListState* state);
+
+	void run(CommandListState*) override;
+
+	bool IsBatchable() const override { return false; }
 };
 
 class LayoutElementOperation : public CommandListCommand {
@@ -1029,7 +1546,7 @@ public:
 	virtual ~CommandListEvaluatable() {}; // Because C++
 
 	virtual float evaluate(CommandListState *state, HackerDevice *device=NULL) = 0;
-	virtual bool static_evaluate(float *ret, HackerDevice *device=NULL) = 0;
+	virtual bool static_evaluate(float *ret, HackerDevice *device=NULL, bool evaluate_variables=false) = 0;
 	virtual bool optimise(HackerDevice *device, std::shared_ptr<CommandListEvaluatable> *replacement) = 0;
 };
 
@@ -1110,7 +1627,7 @@ public:
 
 	std::shared_ptr<CommandListEvaluatable> finalise() override;
 	float evaluate(CommandListState *state, HackerDevice *device=NULL) override;
-	bool static_evaluate(float *ret, HackerDevice *device=NULL) override;
+	bool static_evaluate(float *ret, HackerDevice *device=NULL, bool evaluate_variables=false) override;
 	bool optimise(HackerDevice *device, std::shared_ptr<CommandListEvaluatable> *replacement) override;
 	Walk walk() override;
 
@@ -1196,6 +1713,12 @@ enum class ParamOverrideType {
 	SLI,
 	STEREO_ACTIVE,
 	STEREO_AVAILABLE,
+	FRAME_NUMBER,
+	DRAW_NUMBER,
+	DISPATCH_NUMBER,
+	FRAME_TIME,
+	FPS,
+	RESOURCE_FILTER,
 };
 static EnumName_t<const wchar_t *, ParamOverrideType> ParamOverrideTypeNames[] = {
 	{L"rt_width", ParamOverrideType::RT_WIDTH},
@@ -1235,6 +1758,12 @@ static EnumName_t<const wchar_t *, ParamOverrideType> ParamOverrideTypeNames[] =
 	{L"sli", ParamOverrideType::SLI},
 	{L"stereo_active", ParamOverrideType::STEREO_ACTIVE},
 	{L"stereo_available", ParamOverrideType::STEREO_AVAILABLE},
+	{L"frame_number", ParamOverrideType::FRAME_NUMBER},
+	{L"draw_number", ParamOverrideType::DRAW_NUMBER},
+	{L"dispatch_number", ParamOverrideType::DISPATCH_NUMBER},
+	{L"frame_time", ParamOverrideType::FRAME_TIME},
+	{L"fps", ParamOverrideType::FPS},
+	{L"resource_filter", ParamOverrideType::RESOURCE_FILTER},
 	{NULL, ParamOverrideType::INVALID} // End of list marker
 };
 class CommandListOperand :
@@ -1243,6 +1772,7 @@ class CommandListOperand :
 	public CommandListEvaluatable {
 	float process_texture_filter(CommandListState*);
 	float process_shader_filter(CommandListState*);
+	float process_resource_filter(CommandListState*);
 public:
 	// TODO: Break up into separate classes for each operand type
 	ParamOverrideType type;
@@ -1257,7 +1787,8 @@ public:
 
 	// For texture filters:
 	ResourceCopyTarget texture_filter_target;
-	wchar_t shader_filter_target;
+	ShaderTarget shader_target;
+	ResourceFilterTarget filter_target;
 
 	// For scissor rectangle:
 	unsigned scissor;
@@ -1272,9 +1803,18 @@ public:
 		scissor(0)
 	{}
 
-	bool parse(const wstring *operand, const wstring *ini_namespace, CommandListScope *scope);
+	bool parse_float(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope, size_t& out_length);
+	bool parse_ini_param(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
+	bool parse_variable(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
+	bool parse_slot(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
+	bool parse_target(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
+	bool parse_shader(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
+	bool parse_resource_filter(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
+	bool parse_scissor(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
+	bool parse_ini_keywords(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
+
 	float evaluate(CommandListState *state, HackerDevice *device=NULL) override;
-	bool static_evaluate(float *ret, HackerDevice *device=NULL) override;
+	bool static_evaluate(float *ret, HackerDevice *device=NULL, bool evaluate_variables=false) override;
 	bool optimise(HackerDevice *device, std::shared_ptr<CommandListEvaluatable> *replacement) override;
 };
 
@@ -1284,7 +1824,7 @@ public:
 
 	bool parse(const wstring *expression, const wstring *ini_namespace, CommandListScope *scope);
 	float evaluate(CommandListState *state, HackerDevice *device=NULL);
-	bool static_evaluate(float *ret, HackerDevice *device=NULL);
+	bool static_evaluate(float *ret, HackerDevice *device=NULL, bool evaluate_variables=false);
 	bool optimise(HackerDevice *device);
 };
 
@@ -1336,6 +1876,10 @@ public:
 	bool pre_finalised, post_finalised;
 	bool has_nested_else_if;
 	wstring section;
+
+	bool static_evaluated = false;
+	bool is_static = false;
+	float static_val = 0.0f;
 
 	// Commands cannot statically contain command lists, because the
 	// command may be optimised out and the command list freed while we are
@@ -1424,18 +1968,32 @@ public:
 
 class StoreCommand : public CommandListCommand {
 public:
-	CommandListVariable* var;
 	ResourceCopyTarget src;
-	ResourceCopyOptions options;
-	int loc;
+	CommandListVariable* var = nullptr;
+	ResourceCopyTarget pool_var;
+	unique_ptr<CommandListExpression> offset_expression;
 
 	wstring ini_section;
 
-	StoreCommand() :
-		var(NULL)
-	{}
-
 	void run(CommandListState*) override;
+
+	bool CalculateCopyRegion(
+		const D3D11_BUFFER_DESC& desc,
+		const UINT value_size,
+		UINT64 value_byte_offset,
+		UINT64* copy_offset,
+		UINT64* copy_size,
+		UINT* value_offset);
+	bool ReadValueFromGPU(
+		HackerContext* hacker_context,
+		ID3D11DeviceContext* orig_context,
+		ID3D11Resource* src_resource,
+		UINT64 copy_offset,
+		UINT64 copy_size,
+		UINT value_offset,
+		float& value);
+	bool TryReadValueFromCache(ID3D11Resource* resource, UINT64 byte_offset, float& value);
+	void SetOutputValue(CommandListState* state, float value);
 };
 
 class ClearViewCommand : public CommandListCommand {
@@ -1499,16 +2057,6 @@ public:
 	bool noop(bool post, bool ignore_cto_pre, bool ignore_cto_post) override;
 };
 
-class UpscalingFlipBBCommand : public CommandListCommand {
-public:
-	wstring ini_section;
-
-	UpscalingFlipBBCommand(wstring section);
-	~UpscalingFlipBBCommand();
-
-	void run(CommandListState*) override;
-};
-
 class Draw3DMigotoOverlayCommand : public CommandListCommand {
 public:
 	wstring ini_section;
@@ -1518,6 +2066,18 @@ public:
 	{}
 
 	void run(CommandListState*) override;
+};
+
+class CopyCommandListCommand : public CommandListCommand
+{
+public:
+	ExplicitCommandListSection* dst;
+	ExplicitCommandListSection* src;
+
+	virtual void run(CommandListState* state) override;
+
+private:
+	CommandList* failed_root = nullptr;
 };
 
 void RunCommandList(HackerDevice *mHackerDevice,
@@ -1555,6 +2115,9 @@ bool ParseCommandListVariableAssignment(const wchar_t *section,
 bool ParseCommandListResourceCopyTargetDirective(const wchar_t *section,
 		const wchar_t *key, wstring *val, CommandList *command_list,
 		const wstring *ini_namespace);
+bool ParseCommandListResourceFilterTargetDirective(const wchar_t* section,
+		const wchar_t* key, wstring* val, CommandList* command_list,
+		const wstring* ini_namespace);
 bool ParseCommandListFlowControl(const wchar_t *section, const wstring *line,
 		CommandList *pre_command_list, CommandList *post_command_list,
 		const wstring *ini_namespace);
@@ -1563,3 +2126,76 @@ std::shared_ptr<RunLinkedCommandList>
 void optimise_command_lists(HackerDevice *device);
 bool parse_command_list_var_name(const wstring &name, const wstring *ini_namespace, CommandListVariable **target);
 bool valid_variable_name(const wstring &name);
+
+enum class SeparatorMode
+{
+	Comma,
+	Space,
+};
+
+class CommandArgumentReader
+{
+public:
+	enum class PeekMode
+	{
+		// Stops at whitespace or commas. Used for individual tokens such as identifiers, variables, enums and numeric values.
+		Token,
+		// Stops only at commas, allowing embedded whitespace. Used for parsing expressions that may contain spaces.
+		Argument,
+	};
+
+	CommandArgumentReader(const wchar_t* command, const wstring& input, const wchar_t* section, const wstring* ini_namespace, CommandListScope* scope) :
+		m_command(command),
+		m_input(input),
+		m_pos(0),
+		m_section(section),
+		m_ini_namespace(ini_namespace),
+		m_scope(scope)
+	{
+		LogDebugW(L"Parsing `%ls` arguments: \"%ls\"\n", m_command, m_input.c_str());
+	}
+
+	bool PeekToken(wstring* token, PeekMode mode = PeekMode::Token);
+	bool ConsumeToken();
+	bool GetToken(wstring* token, PeekMode mode = PeekMode::Token);
+
+	template<typename T>
+	bool GetEnum(const EnumName_t<const wchar_t*, T>* names, T invalid, T* out);
+	bool GetVariable(CommandListVariable*& out, bool is_source, PeekMode mode = PeekMode::Token);
+	bool GetTarget(ResourceCopyTarget* out, bool is_source, PeekMode mode = PeekMode::Token, bool validate = true, bool allow_range = false);
+	bool GetFilter(ResourceFilterTarget* out, bool is_source, PeekMode mode = PeekMode::Token, bool validate = true);
+	bool GetFloat(float* out);
+	bool GetHash(uint64_t* out);
+	bool GetExpression(unique_ptr<CommandListExpression>* out);
+
+	bool ConsumeSeparator(SeparatorMode separator_mode);
+	bool Finished();
+
+	const wstring& Error() const { return m_error; }
+	size_t ErrorPosition() const { return m_error_pos; }
+	bool Fail() const;
+
+private:
+	const wchar_t* m_section;
+	const wstring* m_ini_namespace;
+	CommandListScope* m_scope;
+	const wchar_t* m_command;
+
+	const wstring& m_input;
+	size_t m_pos;
+
+	wstring m_peek_token;
+	size_t m_peek_start_pos = 0;
+	size_t m_peek_end_pos = 0;
+	bool m_has_peek_token = false;
+	PeekMode m_peek_mode = PeekMode::Token;
+
+	wstring m_error;
+	size_t m_error_pos = 0;
+
+	void SetError(const wstring& error, size_t pos);
+	void SkipWhitespace();
+
+	// token_end_pos points to the first character after the token, before any separators or whitespace.
+	bool GetTokenInternal(size_t pos, wstring* token, size_t* token_trimmed_end_pos = nullptr, PeekMode mode = PeekMode::Token);
+};

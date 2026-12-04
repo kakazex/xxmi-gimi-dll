@@ -9,17 +9,26 @@
 #include <unordered_set>
 #include <memory>
 
-#include "DLLMainHook.h"
+#include "DllMain.h"
 #include "DirectXMath.h"
 #include "util.h"
 #include "DecompileHLSL.h"
 
 #include "ResourceHash.h"
+#include "ShaderRegex.h"
 #include "CommandList.h"
 #include "profiling.h"
 #include "lock.h"
 
-extern HINSTANCE migoto_handle;
+extern HMODULE migoto_handle;
+
+static EnumName_t<const wchar_t*, LogVerbosity> LogVerbosityNames[] = {
+	{L"disabled", LogVerbosity::DISABLED},
+	{L"warning",  LogVerbosity::WARNING},
+	{L"info",     LogVerbosity::INFO},
+	{L"debug",    LogVerbosity::DEBUG},
+	{NULL,        LogVerbosity::INVALID} // End of list marker
+};
 
 // Resolve circular include dependency between Globals.h ->
 // CommandList.h -> HackerContext.h -> Globals.h
@@ -395,49 +404,56 @@ struct ShaderModelCacheEntry {
 	std::string shaderModel;
 };
 
+enum class InputDisableScope: int8_t {
+	INVALID = -1,
+	NONE    = 0,
+	MODS    = 1,
+	ALL     = 2,
+};
+static EnumName_t<const wchar_t*, InputDisableScope> InputDisableScopeNames[] = {
+	{L"mods", InputDisableScope::MODS},
+	{L"all", InputDisableScope::ALL},
+
+	{NULL, InputDisableScope::INVALID} // End of list marker
+};
+
 struct Globals
 {
-	bool gInitialized;
 	std::string gDefaultLocale;
 	bool bIntendedTargetExe;
 	bool gReloadConfigPending;
 	bool gConfigInitialized;
 	bool gWipeUserConfig;
-	bool gLogInput;
 	bool gShowWarnings;
 	bool dump_all_profiles;
+
+	bool clear_unknown_settings = true;
+	uint32_t current_unknown_settings_hash = 0;
+	uint32_t last_unknown_settings_hash = 0;
+
+	uint64_t ticks_at_launch;
+	uint64_t gSystemTickCount;
 	float gTime;
+	float gFrameTime;
 	float gSettingsSaveTime;
-	DWORD ticks_at_launch;
+
+	FPSCounter gFPSCounter{ 0.1f, 1.0f };
+
 	std::wstring additionalForegroundWindowTitle;
+	const std::wstring gDefaultNamespace = L"d3dx.ini";
 
 	wchar_t SHADER_PATH[MAX_PATH];
 	wchar_t SHADER_CACHE_PATH[MAX_PATH];
-	wchar_t CHAIN_DLL_PATH[MAX_PATH];
-	int load_library_redirect;
 
 	std::wstring user_config;
-	int user_config_dirty;
+	bool user_config_dirty;
 
-	EnableHooks enable_hooks;
-	
-	bool enable_check_interface;
-	int enable_create_device;
-	bool enable_platform_update;
-
-	int GAME_INTERNAL_WIDTH; // this variable stores the resolution width provided by the game (required for the upscaling feature)
-	int GAME_INTERNAL_HEIGHT; // this variable stores the resolution height provided by the game (required for the upscaling feature)
 	int SCREEN_WIDTH;
 	int SCREEN_HEIGHT;
 	int SCREEN_REFRESH;
 	int SCREEN_FULLSCREEN;
-	int SCREEN_UPSCALING;
-	int UPSCALE_MODE;
 	int FILTER_REFRESH[11];
 	bool SCREEN_ALLOW_COMMANDS;
-	bool upscaling_hooks_armed;
-	bool upscaling_command_list_using_explicit_bb_flip;
-	bool bb_is_upscaling_bb;
 	bool implicit_post_checktextureoverride_used;
 
 	MarkingMode marking_mode;
@@ -460,12 +476,16 @@ struct Globals
 	wchar_t ANALYSIS_PATH[MAX_PATH];
 	FrameAnalysisOptions def_analyse_options, cur_analyse_options;
 	std::unordered_set<void*> frame_analysis_seen_rts;
+	bool dump_mips = true;
 
 	ShaderHashType shader_hash_type;
 	bool track_region_hashes;
+	DataCacheBindFlags cache_resource_data = (DataCacheBindFlags)0;
 	bool track_implicit_index_buffers;
 	bool allow_buffer_resize;
 	int texture_hash_version;
+	int dhash_mip_size = 0;
+	bool dhash_allow_rehash = false;
 	int EXPORT_HLSL;		// 0=off, 1=HLSL only, 2=HLSL+OriginalASM, 3= HLSL+OriginalASM+recompiledASM
 	bool EXPORT_SHADERS, EXPORT_FIXED, EXPORT_BINARY, CACHE_SHADERS, SCISSOR_DISABLE;
 	int track_texture_updates;
@@ -500,14 +520,16 @@ struct Globals
 	unsigned frame_no;
 	HWND hWnd; // To translate mouse coordinates to the window
 	bool hide_cursor;
-	bool cursor_upscaling_bypass;
 	bool check_foreground_window;
+	InputDisableScope input_disable_scope;
+	bool disable_input;
 	int gDllInitializationDelay;
 	int gSettingsAutoSaveInterval;
 	int gConfigInitializationDelay;
 	bool gSkipEarlyIncludesLoad;
 	int gFallbackScreenWidth;
 	int gFallbackScreenHeight;
+	bool gForceDetectColorSpace;
 
 	CRITICAL_SECTION mCriticalSection;
 
@@ -571,6 +593,9 @@ struct Globals
 	FuzzyTextureOverrides mFuzzyTextureOverrides;
 
 	std::unordered_map<UINT64, ShaderModelCacheEntry> mShaderModelCache;
+
+	CRITICAL_SECTION mShaderBindingsLock;
+	std::unordered_map<UINT64, ShaderBindings> mShaderBindingsCache;
 
 	unordered_map<uint32_t, TextureOverrideFuzzyMatches> mTextureOverrideDrawIndexMap;  // Contains hash+TextureOverrides pairs indexed by match_index_count
 	unordered_map<uint32_t, TextureOverrideFuzzyMatches> mTextureOverrideDrawVertexMap; // Contains hash+TextureOverrides pairs indexed by match_vertex_count
@@ -689,19 +714,15 @@ struct Globals
 		frame_no(0),
 		hWnd(NULL),
 		hide_cursor(false),
-		cursor_upscaling_bypass(true),
 		check_foreground_window(false),
+		disable_input(false),
+		input_disable_scope(InputDisableScope::INVALID),
 
-		GAME_INTERNAL_WIDTH(1), // it gonna be used by mouse pos hook in case of softwaremouse is on and it can be called before
-		GAME_INTERNAL_HEIGHT(1),//  the swap chain is created and the proper data set to avoid errors in the hooked winapi functions
 		SCREEN_WIDTH(-1),
 		SCREEN_HEIGHT(-1),
 		SCREEN_REFRESH(-1),
 		SCREEN_FULLSCREEN(0),
 		SCREEN_ALLOW_COMMANDS(false),
-		upscaling_hooks_armed(true),
-		upscaling_command_list_using_explicit_bb_flip(false),
-		bb_is_upscaling_bb(false),
 		implicit_post_checktextureoverride_used(false),
 
 		marking_mode(MarkingMode::INVALID),
@@ -709,18 +730,11 @@ struct Globals
 		ZBufferHashToInject(0),
 		SCISSOR_DISABLE(0),
 
-		load_library_redirect(2),
-		enable_hooks(EnableHooks::INVALID),
-		enable_check_interface(false),
-		enable_create_device(0),
-		enable_platform_update(false),
-		gInitialized(false),
 		bIntendedTargetExe(false),
 		gReloadConfigPending(false),
 		gConfigInitialized(false),
 		gWipeUserConfig(false),
-		user_config_dirty(0),
-		gLogInput(false),
+		user_config_dirty(false),
 		gShowWarnings(true),
 		gDllInitializationDelay(0),
 		gSettingsAutoSaveInterval(0),
@@ -728,14 +742,16 @@ struct Globals
 		gSkipEarlyIncludesLoad(true),
 		gFallbackScreenWidth(0),
 		gFallbackScreenHeight(0),
+		gForceDetectColorSpace(false),
 		dump_all_profiles(false),
-		gTime(0)
+		gSystemTickCount(0),
+		gTime(0),
+		gFrameTime(0)
 	{
 		int i;
 
 		SHADER_PATH[0] = 0;
 		SHADER_CACHE_PATH[0] = 0;
-		CHAIN_DLL_PATH[0] = 0;
 
 		ANALYSIS_PATH[0] = 0;
 
@@ -745,68 +761,21 @@ struct Globals
 		for (i = 0; i < 11; i++)
 			FILTER_REFRESH[i] = 0;
 
-		ticks_at_launch = GetTickCount();
+		ticks_at_launch = GetSystemTicks();
 	}
 };
 
-// Everything in this struct has a unique copy per thread. It would be vastly
-// simpler to just use the "thread_local" keyword, but MSDN warns that it can
-// interfere with delay loading DLLs (without any detail as to what it means by
-// that), so to err on the side of caution I'm using the old Win32 TLS API. We
-// are using a structure to ensure we only consume a single TLS slot since they
-// are limited, regardless of how many thread local variables we might want in
-// the future. Use the below accessor function to get a pointer to this
-// structure for the current thread.
-struct TLS
+inline bool& get_com_initialized()
 {
-	// This is set before calling into a DirectX function known to be
-	// problematic if hooks are in use that can lead to one of our
-	// functions being called unexpectedly if DirectX (or a third party
-	// tool sitting between us and DirectX) has implemented the function we
-	// are calling in terms of other hooked functions. We check if it is
-	// set from any function known to be one called by DirectX and call
-	// straight through to the original function if it is set.
-	//
-	// This is very much a band-aid solution to one of the fundamental
-	// problems associated with hooking, but unfortunately hooking is a
-	// reality we cannot avoid and in many cases a necessary evil to solve
-	// certain problems. This is not a complete solution - it protects
-	// against known cases where a function we call can manage to call back
-	// into us, but does not protect against unknown cases of the same
-	// problem, or cases where we call a function that has been hooked by a
-	// third party tool (which we can use other strategies to avoid, such
-	// as the unhookable UnhookableCreateDevice).
-	bool hooking_quirk_protection;
-
-	LockStack locks_held;
-
-	bool com_initialized;
-
-	TLS() :
-		hooking_quirk_protection(false),
-		com_initialized(false)
-	{}
-};
-
-extern DWORD tls_idx;
-static struct TLS* get_tls()
-{
-	TLS* tls = (TLS*)TlsGetValue(tls_idx);
-
-	if (!tls)
-	{
-		tls = new TLS();
-		TlsSetValue(tls_idx, tls);
-	}
-
-	return tls;
+	static thread_local bool com_initialized = false;
+	return com_initialized;
 }
 
 inline bool EnsureCOM()
 {
-	TLS* tls = get_tls();
+	bool& com_initialized = get_com_initialized();
 
-	if (tls->com_initialized)
+	if (com_initialized)
 		return true;
 
 	HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -817,7 +786,7 @@ inline bool EnsureCOM()
 	if (FAILED(hr))
 		return false;
 
-	tls->com_initialized = (hr == S_OK);
+	com_initialized = true;
 
 	return true;
 }
